@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app import cctv, config, db
+from app import cctv, config, db, settings_store
 from app.main import app
 
 JPEG = b"\xff\xd8\xff\xe0" + b"0" * 64 + b"\xff\xd9"
@@ -1152,6 +1153,7 @@ def _settings_payload(**extra):
         "auto_start": True,
         "auto_update": True,
         "record_enabled": True,
+        "sound_enabled": True,
         "storage_gb": 2,
         "preview_enabled": True,
         "flash": False,
@@ -1177,33 +1179,140 @@ def test_settings_backups_save_list_load_delete(client):
     assert saved.status_code == 200, saved.text
     assert saved.json()["created"] is True
     backup_id = saved.json()["backup"]["id"]
-    assert saved.json()["backup"]["keys"] == 11
+    assert saved.json()["backup"]["keys"] == 12
 
-    # 같은 이름으로 다시 저장하면 덮어쓰기
+    # v1.0.9: 같은 이름으로 다시 저장해도 덮어쓰지 않고 새 백업으로 남는다.
     again = client.post(
         "/api/apps/cctv/settings-backups",
         json={"name": "거실 설정", "device_name": "거실 4.4폰", "settings": _settings_payload(storage_gb=8)},
         headers=headers,
     )
     assert again.status_code == 200
-    assert again.json()["created"] is False
-    assert again.json()["backup"]["id"] == backup_id
+    assert again.json()["created"] is True
+    second_id = again.json()["backup"]["id"]
+    assert second_id != backup_id
 
     listing = client.get("/api/apps/cctv/settings-backups", headers=headers).json()
-    assert listing["count"] == 1
+    assert listing["count"] == 2
     assert listing["backups"][0]["name"] == "거실 설정"
     assert "settings" not in listing["backups"][0]      # 목록에는 본문을 싣지 않는다
 
     detail = client.get("/api/apps/cctv/settings-backups/" + backup_id, headers=headers)
     assert detail.status_code == 200
-    assert detail.json()["backup"]["settings"]["storage_gb"] == 8
+    assert detail.json()["backup"]["settings"]["storage_gb"] == 2
     assert detail.json()["backup"]["settings"]["device_name"] == "거실 4.4폰"
+    newer = client.get("/api/apps/cctv/settings-backups/" + second_id, headers=headers)
+    assert newer.json()["backup"]["settings"]["storage_gb"] == 8
 
     deleted = client.delete("/api/apps/cctv/settings-backups/" + backup_id, headers=headers)
     assert deleted.status_code == 200
-    assert client.get("/api/apps/cctv/settings-backups", headers=headers).json()["count"] == 0
+    # 지운 것만 사라지고 다른 백업은 그대로 남는다.
+    assert client.get("/api/apps/cctv/settings-backups", headers=headers).json()["count"] == 1
     assert client.get("/api/apps/cctv/settings-backups/" + backup_id, headers=headers).status_code == 404
+    assert client.get("/api/apps/cctv/settings-backups/" + second_id, headers=headers).status_code == 200
     assert client.delete("/api/apps/cctv/settings-backups/" + backup_id, headers=headers).status_code == 404
+
+
+def test_settings_backups_keep_every_save_as_its_own_file(client):
+    """같은 이름을 반복해 저장해도 파일 하나씩 따로 쌓여 이력이 모두 남는다."""
+    _password_from_config()
+    headers = _camera_headers()
+    ids = []
+    for gb in (1, 2, 4):
+        response = client.post(
+            "/api/apps/cctv/settings-backups",
+            json={"name": "같은 이름", "settings": _settings_payload(storage_gb=gb)},
+            headers=headers,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["created"] is True
+        ids.append(response.json()["backup"]["id"])
+    assert len(set(ids)) == 3
+
+    folder = config.CCTV_SETTINGS_BACKUP_DIR / "cctv"
+    files = sorted(path.name for path in folder.glob("*.json"))
+    assert files == sorted(backup_id + ".json" for backup_id in ids)
+    # 예전 한 파일 방식(backups.json)은 더 이상 만들지 않는다.
+    assert not (folder / "backups.json").exists()
+
+    listing = client.get("/api/apps/cctv/settings-backups", headers=headers).json()
+    assert listing["count"] == 3
+    assert all(item["name"] == "같은 이름" for item in listing["backups"])
+    stored = {
+        json.loads((folder / (backup_id + ".json")).read_text(encoding="utf-8"))["backup"]["settings"]["storage_gb"]
+        for backup_id in ids
+    }
+    assert stored == {1, 2, 4}
+
+
+def test_settings_backups_read_old_single_file_and_migrate_it(client):
+    """예전 backups.json(목록 한 파일)은 그대로 읽히고, 별도 파일로 옮겨진다."""
+    _password_from_config()
+    headers = _camera_headers()
+    folder = config.CCTV_SETTINGS_BACKUP_DIR / "cctv"
+    folder.mkdir(parents=True, exist_ok=True)
+    legacy = {
+        "app_id": "cctv",
+        "updated_at": "2026-11-29T10:00:00+09:00",
+        "backups": [
+            {
+                "id": "aaaa1111bbbb",
+                "name": "예전 백업",
+                "device_name": "거실 폰",
+                "keys": 1,
+                "seq": 1,
+                "created_at": "2026-11-29T10:00:00+09:00",
+                "updated_at": "2026-11-29T10:00:00+09:00",
+                "settings": {"quality": "high"},
+            }
+        ],
+    }
+    (folder / "backups.json").write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
+
+    listing = client.get("/api/apps/cctv/settings-backups", headers=headers).json()
+    assert listing["count"] == 1
+    assert listing["backups"][0]["id"] == "aaaa1111bbbb"
+    assert listing["backups"][0]["name"] == "예전 백업"
+    detail = client.get("/api/apps/cctv/settings-backups/aaaa1111bbbb", headers=headers)
+    assert detail.status_code == 200
+    assert detail.json()["backup"]["settings"]["quality"] == "high"
+    # 새 파일로 옮겨지고 원본은 지우지 않고 이름만 바꿔 보관한다.
+    assert (folder / "aaaa1111bbbb.json").is_file()
+    assert (folder / "backups.json.migrated").is_file()
+    assert not (folder / "backups.json").exists()
+
+    # 옮긴 뒤에도 새 백업은 따로 쌓인다.
+    saved = client.post(
+        "/api/apps/cctv/settings-backups",
+        json={"name": "예전 백업", "settings": _settings_payload()},
+        headers=headers,
+    )
+    assert saved.status_code == 200
+    assert saved.json()["backup"]["id"] != "aaaa1111bbbb"
+    assert client.get("/api/apps/cctv/settings-backups", headers=headers).json()["count"] == 2
+
+
+def test_settings_backups_limit_and_bad_id(client, monkeypatch):
+    _password_from_config()
+    headers = _camera_headers()
+    monkeypatch.setattr(config, "MAX_SETTINGS_BACKUPS", 2)
+    for index in range(2):
+        assert client.post(
+            "/api/apps/cctv/settings-backups",
+            json={"name": f"백업 {index}", "settings": _settings_payload()},
+            headers=headers,
+        ).status_code == 200
+    over = client.post(
+        "/api/apps/cctv/settings-backups",
+        json={"name": "넘침", "settings": _settings_payload()},
+        headers=headers,
+    )
+    assert over.status_code == 409
+    assert "2개" in over.json()["detail"]
+    # 폴더를 벗어나는 ID 는 파일을 읽지도 지우지도 않는다.
+    assert settings_store.get_backup("cctv", "../../etc/passwd") is None
+    assert settings_store.delete_backup("cctv", "../../etc/passwd") is False
+    assert client.get("/api/apps/cctv/settings-backups/aaaaaaaaaaaa", headers=headers).status_code == 404
 
 
 def test_settings_backups_need_camera_token_and_valid_body(client):
@@ -1212,29 +1321,34 @@ def test_settings_backups_need_camera_token_and_valid_body(client):
     assert client.post("/api/apps/cctv/settings-backups", json={"settings": {}}).status_code == 401
     headers = _camera_headers()
     assert client.post("/api/apps/cctv/settings-backups", json={"settings": "nope"}, headers=headers).status_code == 400
-    # 이름을 비워도 날짜로 채워 저장한다
+    # 이름을 비워도 저장 시각(초까지)으로 채워 저장한다(v1.0.9).
     auto = client.post(
         "/api/apps/cctv/settings-backups",
         json={"name": "", "settings": {"quality": "high"}},
         headers=headers,
     )
     assert auto.status_code == 200
-    assert auto.json()["backup"]["name"].startswith("백업 ")
+    name = auto.json()["backup"]["name"]
+    assert name.startswith("백업 ")
+    assert re.match(r"^백업 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$", name), name
 
 
-def test_settings_backups_are_stored_outside_the_autodial_db(client, tmp_path):
-    """설정 백업은 /data/cctv_settings_backups 에 따로 저장된다(자동 발신 DB·매크로·녹화와 분리)."""
+def test_settings_backups_are_stored_outside_the_autodial_db(client):
+    """설정 백업은 /data/cctv_settings_backups 의 별도 파일에 저장된다(자동 발신 DB·매크로·녹화와 분리)."""
     _password_from_config()
-    client.post(
+    saved = client.post(
         "/api/apps/cctv/settings-backups",
         json={"name": "분리 확인", "settings": {"quality": "low"}},
         headers=_camera_headers(),
     )
-    path = config.CCTV_SETTINGS_BACKUP_DIR / "cctv" / "backups.json"
+    backup_id = saved.json()["backup"]["id"]
+    path = config.CCTV_SETTINGS_BACKUP_DIR / "cctv" / (backup_id + ".json")
     assert path.is_file()
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data["app_id"] == "cctv"
-    assert data["backups"][0]["name"] == "분리 확인"
+    assert data["backup"]["id"] == backup_id
+    assert data["backup"]["name"] == "분리 확인"
+    assert data["backup"]["settings"]["quality"] == "low"
     # 자동 발신 DB·매크로 백업 폴더는 만들어지지도 건드려지지도 않는다
     assert not (config.MACRO_BACKUP_DIR / "cctv").exists()
 

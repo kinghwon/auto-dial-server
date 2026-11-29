@@ -1674,8 +1674,10 @@ def cctv_camera_config(
 
 
 # --- 앱·서버 설정 백업(전 앱 공통 표준: '자동 매크로' 백업과 같은 방식) ---------
-# 보관: /data/cctv_settings_backups/cctv/backups.json
-#       (자동 발신 DB(/data/autodialer.db)·매크로 백업·녹화 사본과 완전히 분리)
+# 보관(v1.0.9): /data/cctv_settings_backups/cctv/<id>.json — 백업 하나에 파일 하나.
+#       같은 이름으로 저장해도 덮어쓰지 않고 새 파일로 남겨 이력을 보존한다.
+#       (예전 backups.json 한 파일은 읽을 때 자동으로 별도 파일로 옮긴다)
+#       자동 발신 DB(/data/autodialer.db)·매크로 백업·녹화 사본과 완전히 분리)
 # 인증: 폰 앱이 보내는 카메라 토큰(X-CCTV-Token)이 있어야 저장·조회·삭제할 수 있다.
 SETTINGS_APP_ID = "cctv"
 
@@ -1703,7 +1705,7 @@ async def cctv_settings_backups_save(
     x_cctv_token: Optional[str] = Header(default=None, alias="X-CCTV-Token"),
     legacy_token: Optional[str] = Header(default=None, alias="CCTV_CAMERA_TOKEN"),
 ):
-    """지금 앱 설정을 서버에 백업한다(같은 이름이면 덮어쓰기)."""
+    """지금 앱 설정을 서버에 백업한다(같은 이름이어도 새 백업 파일로 따로 저장)."""
     require_camera(x_cctv_token, legacy_token)
     try:
         body = await request.json()
