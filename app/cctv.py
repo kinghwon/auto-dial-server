@@ -33,8 +33,9 @@ from typing import Optional
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from starlette.background import BackgroundTask
 
-from . import cctv_page, config
+from . import cctv_page, config, settings_store
 
 logger = logging.getLogger("auto-dialer.cctv")
 
@@ -245,6 +246,8 @@ class _Device:
         self.recordings_capacity = 0
         self.recording_request: Optional[dict] = None
         self.recording_error = ""
+        # 뷰어가 폰에 지워 달라고 한 구간(다음 하트비트에 폰이 지우고 목록을 다시 보낸다)
+        self.recording_delete: Optional[dict] = None
         # 뷰어 재생용으로 풀어 둔 구간: id -> {dir, frames, audio, started_at, bytes, at}
         self.recording_cache: dict[str, dict] = {}
 
@@ -271,6 +274,7 @@ class _Device:
         self.recordings_capacity = 0
         self.recording_request = None
         self.recording_error = ""
+        self.recording_delete = None
         self.recording_cache = {}
 
 
@@ -1193,6 +1197,119 @@ def cctv_recordings_audio(
     return _media_response(request, Path(cached["dir"]) / name, kind)
 
 
+@router.get("/api/cctv/recordings/download")
+def cctv_recordings_download(
+    request: Request,
+    segment: str = Query(default=""),
+    device: Optional[str] = None,
+):
+    """서버에 풀어 둔 녹화 사본을 zip 하나로 내려준다(사진 + 소리 + meta.json).
+
+    폰의 원본을 지우지 않는다 — 내려받기 사본만 만든다.
+    아직 폰에서 올라오지 않은 구간은 404 로 알려 주고, 뷰어가 재생(요청)부터 하게 한다.
+    """
+    require_viewer(request)
+    rid = valid_recording_id(segment)
+    if not rid:
+        raise HTTPException(status_code=400, detail="구간 이름이 올바르지 않습니다.")
+    with _state.lock:
+        target = _state.pick(device)
+        cached = target.recording_cache.get(rid) if target is not None else None
+    if not cached:
+        raise HTTPException(
+            status_code=404,
+            detail="아직 폰에서 올라오지 않은 구간입니다. [재생]을 눌러 폰에서 받아 온 뒤 내려받아 주세요.",
+        )
+    folder = Path(cached["dir"])
+    zip_path = folder.parent / ("download-" + rid + ".zip")
+    try:
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as archive:
+            frames_dir = folder / "frames"
+            for frame in sorted(frames_dir.glob("*.jpg")):
+                archive.write(frame, "frames/" + frame.name)
+            audio_name = cached.get("audio_name") or "audio.aac"
+            audio_file = folder / audio_name
+            if cached.get("audio") and audio_file.is_file():
+                archive.write(audio_file, audio_name)
+            meta = {
+                "id": rid,
+                "started_at": int(cached.get("started_at") or 0),
+                "duration_ms": int(cached.get("duration_ms") or 0),
+                "frames": len(cached.get("frames") or []),
+                "has_audio": bool(cached.get("audio")),
+            }
+            archive.writestr("meta.json", json.dumps(meta, ensure_ascii=False))
+    except (OSError, zipfile.BadZipFile) as exc:
+        try:
+            zip_path.unlink()
+        except OSError:
+            pass
+        raise HTTPException(status_code=500, detail="녹화 zip 을 만들지 못했습니다.") from exc
+
+    def _cleanup() -> None:
+        try:
+            zip_path.unlink()
+        except OSError:
+            pass
+
+    headers = {"Content-Disposition": 'attachment; filename="cctv-%s.zip"' % rid}
+    return StreamingResponse(
+        iter([zip_path.read_bytes()]),
+        media_type="application/zip",
+        headers=headers,
+        background=BackgroundTask(_cleanup),
+    )
+
+
+@router.post("/api/cctv/recordings/delete")
+async def cctv_recordings_delete(request: Request, device: Optional[str] = None):
+    """뷰어가 고른 녹화 구간을 폰에서 지워 달라고 요청한다.
+
+    · 원본은 폰에 있다 — 폰이 다음 하트비트(≤4초)에 그 구간 폴더를 지우고 목록을 다시 보낸다.
+    · 서버가 들고 있던 재생용 사본도 함께 지운다(디스크만 정리, 자동 발신 DB 는 건드리지 않는다).
+    """
+    require_viewer(request)
+    try:
+        body = await request.json()
+    except ValueError:
+        body = {}
+    body = body if isinstance(body, dict) else {}
+    raw = body.get("segments")
+    if raw is None:
+        raw = [body.get("segment")] if body.get("segment") else []
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        raise HTTPException(status_code=400, detail="segments 는 배열이어야 합니다.")
+    segments = [valid_recording_id(item) for item in raw[:200]]
+    segments = [item for item in segments if item]
+    if not segments:
+        raise HTTPException(status_code=400, detail="지울 구간 이름이 올바르지 않습니다.")
+    with _state.lock:
+        target = _state.pick(device or body.get("device"))
+        if target is None:
+            raise HTTPException(status_code=404, detail="등록된 기기가 없습니다.")
+        known = {item.get("id") for item in target.recordings}
+        for segment in segments:
+            _drop_cached_recording(target, segment)
+        target.recordings = [item for item in target.recordings if item.get("id") not in set(segments)]
+        target.recordings_total = sum(int(item.get("bytes") or 0) for item in target.recordings)
+        pending = target.recording_request or {}
+        if pending.get("segment") in set(segments):
+            target.recording_request = None
+        previous = target.recording_delete or {}
+        merged = [item for item in (previous.get("segments") or []) if item not in set(segments)]
+        target.recording_delete = {"segments": merged + segments, "at": _now()}
+        target_key = target.key
+    logger.info("CCTV 녹화 삭제 요청: %s / %s", target_key, ", ".join(segments))
+    return {
+        "ok": True,
+        "device": target_key,
+        "requested": segments,
+        "on_phone": sum(1 for item in segments if item in known),
+    }
+
+
 # --- 카메라(폰) 쪽 -----------------------------------------------------------
 def _body_device(body: dict, header_id: Optional[str], header_name: Optional[str]) -> tuple[str, str]:
     """폰이 보낸 본문·헤더에서 (device_id, device_name) 을 꺼낸다."""
@@ -1266,6 +1383,12 @@ async def cctv_camera_heartbeat(
             device.recording_error = "제한 시간 안에 올리지 못했습니다."
             request_info = None
         index_wanted = (not device.recordings_at) or (_now() - device.recordings_at) > 60
+        # 뷰어가 지워 달라고 한 구간이 있으면 폰에 알려 준다(폰이 지우고 목록을 다시 보낸다).
+        delete_info = device.recording_delete
+        if delete_info and (_now() - float(delete_info.get("at") or 0)) > RECORDING_REQUEST_TIMEOUT_SEC:
+            delete_info = None
+        # 한 번 전달하면 비운다(폰이 지운 뒤 목록을 다시 보내 확인된다).
+        device.recording_delete = None
         resolved_name = device.name
         resolved_key = device.key
     return {
@@ -1276,6 +1399,7 @@ async def cctv_camera_heartbeat(
         "commands": commands,
         "viewer_active": wanted,
         "recording_request": request_info,
+        "recording_delete": delete_info,
         "recording_index_wanted": index_wanted,
         "heartbeat_sec": int(getattr(config, "CCTV_HEARTBEAT_SEC", 4) or 4),
         "fps_choices": list(FPS_CHOICES),
@@ -1544,3 +1668,88 @@ def cctv_camera_config(
         "server_time": time.strftime("%Y-%m-%d %H:%M:%S"),
         "heartbeat_sec": int(getattr(config, "CCTV_HEARTBEAT_SEC", 4) or 4),
     }
+
+
+# --- 앱·서버 설정 백업(전 앱 공통 표준: '자동 매크로' 백업과 같은 방식) ---------
+# 보관: /data/cctv_settings_backups/cctv/backups.json
+#       (자동 발신 DB(/data/autodialer.db)·매크로 백업·녹화 사본과 완전히 분리)
+# 인증: 폰 앱이 보내는 카메라 토큰(X-CCTV-Token)이 있어야 저장·조회·삭제할 수 있다.
+SETTINGS_APP_ID = "cctv"
+
+
+@router.get("/api/apps/cctv/settings-backups")
+def cctv_settings_backups_list(
+    x_cctv_token: Optional[str] = Header(default=None, alias="X-CCTV-Token"),
+    legacy_token: Optional[str] = Header(default=None, alias="CCTV_CAMERA_TOKEN"),
+):
+    """서버에 저장된 설정 백업 목록(최신 저장 순, 설정 본문 제외)."""
+    require_camera(x_cctv_token, legacy_token)
+    backups = settings_store.list_backups(SETTINGS_APP_ID)
+    return {
+        "ok": True,
+        "app_id": SETTINGS_APP_ID,
+        "count": len(backups),
+        "max": int(getattr(config, "MAX_SETTINGS_BACKUPS", 100) or 100),
+        "backups": backups,
+    }
+
+
+@router.post("/api/apps/cctv/settings-backups")
+async def cctv_settings_backups_save(
+    request: Request,
+    x_cctv_token: Optional[str] = Header(default=None, alias="X-CCTV-Token"),
+    legacy_token: Optional[str] = Header(default=None, alias="CCTV_CAMERA_TOKEN"),
+):
+    """지금 앱 설정을 서버에 백업한다(같은 이름이면 덮어쓰기)."""
+    require_camera(x_cctv_token, legacy_token)
+    try:
+        body = await request.json()
+    except ValueError:
+        body = {}
+    body = body if isinstance(body, dict) else {}
+    settings = body.get("settings")
+    if not isinstance(settings, dict):
+        raise HTTPException(status_code=400, detail="settings 는 JSON 객체여야 합니다.")
+    try:
+        meta, created = settings_store.save_backup(
+            SETTINGS_APP_ID,
+            str(body.get("name") or ""),
+            str(body.get("device_name") or ""),
+            settings,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except OSError as exc:
+        logger.error("CCTV 설정 백업 저장 실패: %s", exc)
+        raise HTTPException(status_code=500, detail="설정 백업을 저장하지 못했습니다.")
+    logger.info("CCTV 설정 백업 저장: '%s' %s개 항목", meta["name"], meta["keys"])
+    return {"ok": True, "app_id": SETTINGS_APP_ID, "created": created, "backup": meta}
+
+
+@router.get("/api/apps/cctv/settings-backups/{backup_id}")
+def cctv_settings_backups_detail(
+    backup_id: str,
+    x_cctv_token: Optional[str] = Header(default=None, alias="X-CCTV-Token"),
+    legacy_token: Optional[str] = Header(default=None, alias="CCTV_CAMERA_TOKEN"),
+):
+    """백업 하나의 전체 설정 값(불러오기)."""
+    require_camera(x_cctv_token, legacy_token)
+    backup = settings_store.get_backup(SETTINGS_APP_ID, (backup_id or "").strip())
+    if backup is None:
+        raise HTTPException(status_code=404, detail="저장된 설정 백업이 없습니다.")
+    return {"ok": True, "app_id": SETTINGS_APP_ID, "backup": backup}
+
+
+@router.delete("/api/apps/cctv/settings-backups/{backup_id}")
+def cctv_settings_backups_delete(
+    backup_id: str,
+    x_cctv_token: Optional[str] = Header(default=None, alias="X-CCTV-Token"),
+    legacy_token: Optional[str] = Header(default=None, alias="CCTV_CAMERA_TOKEN"),
+):
+    """설정 백업 삭제."""
+    require_camera(x_cctv_token, legacy_token)
+    cleaned = (backup_id or "").strip()
+    if not settings_store.delete_backup(SETTINGS_APP_ID, cleaned):
+        raise HTTPException(status_code=404, detail="저장된 설정 백업이 없습니다.")
+    logger.info("CCTV 설정 백업 삭제: %s", cleaned)
+    return {"ok": True, "app_id": SETTINGS_APP_ID, "deleted": cleaned}

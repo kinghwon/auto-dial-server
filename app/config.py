@@ -61,6 +61,11 @@ CCTV_HEARTBEAT_SEC = int(os.getenv("CCTV_HEARTBEAT_SEC", "4"))
 CCTV_RECORDING_DIR = Path(os.getenv("CCTV_RECORDING_DIR") or (DATA_DIR / "cctv_recordings"))
 # 뷰어 재생용으로 서버에 잠시 보관하는 녹화 사본의 전체 용량 상한(MB). 넘으면 오래된 구간부터 지운다.
 CCTV_RECORDING_CACHE_MB = int(os.getenv("CCTV_RECORDING_CACHE_MB", "2048"))
+# 초경량 CCTV 앱·서버 설정 백업 보관 폴더.
+# 자동 발신 DB(/data/autodialer.db)·매크로 백업(macro_backups)·녹화(cctv_recordings)와 완전히 분리한다.
+CCTV_SETTINGS_BACKUP_DIR = Path(os.getenv("CCTV_SETTINGS_BACKUP_DIR") or (DATA_DIR / "cctv_settings_backups"))
+# 앱 하나에 저장할 수 있는 설정 백업 개수 상한
+MAX_SETTINGS_BACKUPS = int(os.getenv("MAX_SETTINGS_BACKUPS", "100"))
 
 TZ_NAME = os.getenv("APP_TZ", "Asia/Seoul")
 TZ = ZoneInfo(TZ_NAME)

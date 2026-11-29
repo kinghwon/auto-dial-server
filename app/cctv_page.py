@@ -186,12 +186,23 @@ VIEWER_HTML = """<!DOCTYPE html>
   }
   @media (max-width: 430px) { .reclist { grid-template-columns: 1fr; } }
   .recitem {
-    text-align: left; padding: 9px 11px; font-size: 12.5px; border-radius: 9px; cursor: pointer;
+    text-align: left; padding: 8px 9px; font-size: 12.5px; border-radius: 9px;
     border: 1px solid #2a3241; background: #141922; color: #dfe5ee; line-height: 1.45;
   }
   .recitem.on { border-color: #3b6bd6; background: #1b2b4d; color: #eaf1ff; }
+  .recitem .recopen {
+    display: block; width: 100%; text-align: left; background: none; border: 0;
+    color: inherit; padding: 0; font: inherit; cursor: pointer;
+  }
   .recitem .rt { font-weight: 700; font-size: 13px; }
   .recitem .rm { color: #93a0b4; font-size: 11.5px; }
+  .recitem .recacts { display: flex; gap: 6px; margin-top: 6px; }
+  .recitem .recacts button {
+    flex: 1; padding: 6px 8px; font-size: 11.5px; font-weight: 700; border-radius: 7px;
+    border: 1px solid #2a3241; background: #1b2431; color: #dfe5ee; cursor: pointer;
+  }
+  .recitem .recacts button.dl { color: #9fd0ff; }
+  .recitem .recacts button.del { color: #ff9aa8; }
   .recstage {
     background: #000; border-radius: 10px; overflow: hidden; margin-top: 10px;
     display: flex; align-items: center; justify-content: center; min-height: 160px;
@@ -270,7 +281,7 @@ VIEWER_HTML = """<!DOCTYPE html>
     <div class="card" style="margin-top:8px">
       <details id="recDetails">
         <summary>🎞 녹화 보기 (폰에 저장된 영상 · 소리)</summary>
-        <p style="margin-top:10px">폰 저장소에 쌓인 녹화입니다. 구간을 고르면 폰이 그 구간을 보내 주고, 사진과 소리를 맞춰 재생합니다.</p>
+        <p style="margin-top:10px">폰 저장소에 쌓인 녹화입니다. 구간을 고르면 폰이 그 구간을 보내 주고, 사진과 소리를 맞춰 재생합니다. 각 구간의 <b>⬇ 내려받기</b>(zip)와 <b>🗑 지우기</b>(폰에서 삭제)도 여기서 할 수 있습니다.</p>
         <div class="row" style="margin-bottom:8px">
           <button class="act" id="btnRecReload" type="button">↻ 목록 새로 고침</button>
           <span class="val" id="recInfo">-</span>
@@ -1010,21 +1021,50 @@ VIEWER_HTML = """<!DOCTYPE html>
         box.innerHTML = '';
         // 최근 구간이 위로 오게(폰 목록은 오래된 것 → 최근 것)
         items.slice().reverse().forEach(function (item) {
+          var wrap = document.createElement('div');
+          wrap.className = 'recitem' + (item.id === rec.seg ? ' on' : '');
+          wrap.setAttribute('data-seg', item.id);
           var btn = document.createElement('button');
           btn.type = 'button';
-          btn.className = 'recitem' + (item.id === rec.seg ? ' on' : '');
-          btn.setAttribute('data-seg', item.id);
+          btn.className = 'recopen';
           var title = document.createElement('div');
           title.className = 'rt';
           title.textContent = fmtWhen(item.started_at) + ' · ' + fmtClock(item.duration_ms);
           var meta = document.createElement('div');
           meta.className = 'rm';
           meta.textContent = '사진 ' + (item.frames || 0) + '장 · ' + fmtBytes(item.bytes)
-            + (item.has_audio ? ' · 🔈 소리' : ' · 소리 없음');
+            + (item.has_audio ? ' · 🔈 소리' : ' · 소리 없음')
+            + (item.cached ? ' · ⬇ 준비됨' : '');
           btn.appendChild(title);
           btn.appendChild(meta);
           btn.addEventListener('click', function () { openRecording(item); });
-          box.appendChild(btn);
+          wrap.appendChild(btn);
+
+          // 구간별 내려받기(zip) · 지우기(폰에서 삭제)
+          var acts = document.createElement('div');
+          acts.className = 'recacts';
+          var dl = document.createElement('button');
+          dl.type = 'button';
+          dl.className = 'dl';
+          dl.textContent = '⬇ 내려받기';
+          dl.title = '이 구간을 zip 으로 내려받습니다';
+          dl.addEventListener('click', function (e) {
+            e.stopPropagation();
+            downloadRecording(item);
+          });
+          var del = document.createElement('button');
+          del.type = 'button';
+          del.className = 'del';
+          del.textContent = '🗑 지우기';
+          del.title = '폰 저장소에서 이 구간을 지웁니다';
+          del.addEventListener('click', function (e) {
+            e.stopPropagation();
+            deleteRecording(item);
+          });
+          acts.appendChild(dl);
+          acts.appendChild(del);
+          wrap.appendChild(acts);
+          box.appendChild(wrap);
         });
       })
       .catch(function () { $('recInfo').textContent = '목록을 받지 못했습니다.'; });
@@ -1106,9 +1146,71 @@ VIEWER_HTML = """<!DOCTYPE html>
       .catch(function () { rec.pollTimer = setTimeout(function () { checkRecStatus(true); }, 3000); });
   }
 
+  // ---- 구간 내려받기(zip) · 지우기(폰에서 삭제) ---------------------------
+  function recDownloadUrl(seg) {
+    return '/api/cctv/recordings/download?device=' + encodeURIComponent(selected)
+      + '&segment=' + encodeURIComponent(seg);
+  }
+
+  function startRecDownload(seg) {
+    var a = document.createElement('a');
+    a.href = recDownloadUrl(seg);
+    a.download = 'cctv-' + seg + '.zip';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setRecMsg('내려받기를 시작했습니다 — 브라우저의 내려받기 폴더를 보세요.');
+  }
+
+  function waitThenDownload(seg, tries) {
+    if (tries > 90) {
+      setRecMsg('폰이 시간 안에 보내지 못했습니다. 잠시 뒤 다시 눌러 주세요.', true);
+      return;
+    }
+    fetch('/api/cctv/recordings/status?device=' + encodeURIComponent(selected)
+          + '&segment=' + encodeURIComponent(seg), { credentials: 'same-origin', cache: 'no-store' })
+      .then(function (r) { if (r.status === 401) location.href = '/cctv'; return r.json(); })
+      .then(function (s) {
+        if (s.state === 'ready') { startRecDownload(seg); return; }
+        if (s.state === 'missing') { setRecMsg('그 구간이 폰에 없습니다. 목록을 새로 고쳐 주세요.', true); return; }
+        setRecMsg('폰이 이 구간을 보내는 중입니다… (' + Number(s.waited_sec || 0) + '초)');
+        setTimeout(function () { waitThenDownload(seg, tries + 1); }, 2000);
+      })
+      .catch(function () { setTimeout(function () { waitThenDownload(seg, tries + 1); }, 3000); });
+  }
+
+  function downloadRecording(item) {
+    if (item.cached) { startRecDownload(item.id); return; }
+    // 아직 폰에서 올라오지 않았으면 먼저 요청하고, 준비되면 내려받는다.
+    setRecMsg('폰에 이 구간을 요청했습니다. 준비되면 자동으로 내려받습니다…');
+    post('/api/cctv/recordings/request', { segment: item.id, device: selected })
+      .then(function () { waitThenDownload(item.id, 0); })
+      .catch(function (e) { setRecMsg(e.message, true); });
+  }
+
+  function deleteRecording(item) {
+    var when = fmtWhen(item.started_at) + ' · ' + fmtClock(item.duration_ms);
+    if (!window.confirm('폰 저장소에서 이 녹화 구간을 지울까요?\n\n' + when
+        + '\n사진 ' + (item.frames || 0) + '장 · ' + fmtBytes(item.bytes)
+        + '\n\n지운 영상은 되돌릴 수 없습니다.')) {
+      return;
+    }
+    setRecMsg('삭제 요청을 보내는 중…');
+    post('/api/cctv/recordings/delete', { segments: [item.id], device: selected })
+      .then(function (j) {
+        if (rec.seg === item.id) {
+          rec.seg = '';
+          stopRecPlayback(true);
+          $('recPlayer').style.display = 'none';
+        }
+        setRecMsg('폰에 삭제 요청을 보냈습니다 — 다음 연결(≤4초)에 폰에서 지워지고 목록이 갱신됩니다.');
+        loadRecList();
+      })
+      .catch(function (e) { setRecMsg(e.message, true); });
+  }
+
   function setupRecPlayer() {
-    var audio = $('recAudio');
-    if (rec.audio) {
+    var audio = $('recAudio');    if (rec.audio) {
       audio.style.display = '';
       audio.src = recUrl('/api/cctv/recordings/audio') + '&v=' + (rec.startedAt || 0);
       setRecMsg('소리와 사진을 맞춰 재생합니다. ▶ 재생을 누르세요.');

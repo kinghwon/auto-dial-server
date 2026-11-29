@@ -22,6 +22,7 @@ def isolate_cctv(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "SCHEDULER_ENABLED", False)
     monkeypatch.setattr(config, "API_KEY", "")
     monkeypatch.setattr(config, "CCTV_CONFIG_PATH", tmp_path / "cctv_config.json")
+    monkeypatch.setattr(config, "CCTV_SETTINGS_BACKUP_DIR", tmp_path / "cctv_settings_backups")
     monkeypatch.setattr(config, "CCTV_VIEWER_ACTIVE_SEC", 10)
     cctv.reset_state()
     db.init_db()
@@ -1050,3 +1051,189 @@ def test_recording_audio_m4a_is_served_as_mp4(client):
     assert audio.status_code == 200
     assert audio.headers["content-type"] == "audio/mp4"
     assert audio.content.startswith(b"\x00\x00\x00\x18ftyp")
+
+
+# ---------------------------------------------------------------------------
+# v1.0.8: 저장한 영상 지우기(폰에 요청) · zip 내려받기 · 설정 백업
+# ---------------------------------------------------------------------------
+def test_viewer_can_delete_a_recording_on_the_phone(client):
+    _password_from_config()
+    _send_index(client, [_entry("seg-1"), _entry("seg-2", started_at=1764402660000)])
+    _login(client)
+    # 한 구간을 폰에서 받아 두면 서버 사본도 생긴다
+    client.post("/api/cctv/recordings/request", json={"segment": "seg-1", "device": "rec-dev"})
+    client.post(
+        "/api/cctv/camera/recordings/upload?segment=seg-1",
+        content=_zip_of_recording([0, 333], audio=b"AUDIO"),
+        headers={**_camera_headers(), "X-CCTV-Device-Id": "rec-dev"},
+    )
+    assert client.get("/api/cctv/recordings/status?device=rec-dev&segment=seg-1").json()["state"] == "ready"
+
+    response = client.post("/api/cctv/recordings/delete", json={"segments": ["seg-1"], "device": "rec-dev"})
+    assert response.status_code == 200, response.text
+    assert response.json()["requested"] == ["seg-1"]
+    assert response.json()["on_phone"] == 1
+
+    # 서버 목록·재생 사본에서 바로 빠진다
+    data = client.get("/api/cctv/recordings?device=rec-dev").json()
+    assert [item["id"] for item in data["recordings"]] == ["seg-2"]
+    assert data["total_bytes"] == 3000
+    assert client.get("/api/cctv/recordings/status?device=rec-dev&segment=seg-1").json()["state"] in ("missing", "idle")
+
+    # 폰에는 다음 하트비트로 삭제 요청이 전달되고, 한 번 전달하면 비운다
+    first = _heartbeat(client, "rec-dev", "거실 폰").json()
+    assert first["recording_delete"]["segments"] == ["seg-1"]
+    assert _heartbeat(client, "rec-dev", "거실 폰").json()["recording_delete"] is None
+
+
+def test_recording_delete_needs_login_and_valid_segment(client):
+    _password_from_config()
+    _send_index(client, [_entry("seg-1")])
+    assert client.post("/api/cctv/recordings/delete", json={"segments": ["seg-1"]}).status_code == 401
+    _login(client)
+    assert client.post("/api/cctv/recordings/delete", json={"segments": []}).status_code == 400
+    assert client.post("/api/cctv/recordings/delete", json={"segments": ["../etc"]}).status_code == 400
+
+
+def test_viewer_can_download_a_recording_as_zip(client):
+    import io
+    import zipfile
+
+    _password_from_config()
+    _send_index(client, [_entry("seg-1", frames=2, audio=True)])
+    _login(client)
+    client.post("/api/cctv/recordings/request", json={"segment": "seg-1", "device": "rec-dev"})
+    client.post(
+        "/api/cctv/camera/recordings/upload?segment=seg-1",
+        content=_zip_of_recording([0, 500], audio=b"AUDIOSTREAM"),
+        headers={**_camera_headers(), "X-CCTV-Device-Id": "rec-dev"},
+    )
+
+    download = client.get("/api/cctv/recordings/download?device=rec-dev&segment=seg-1")
+    assert download.status_code == 200, download.text
+    assert download.headers["content-type"] == "application/zip"
+    assert "attachment" in download.headers["content-disposition"]
+    assert "cctv-seg-1.zip" in download.headers["content-disposition"]
+    with zipfile.ZipFile(io.BytesIO(download.content)) as archive:
+        names = archive.namelist()
+        assert "frames/f00000000.jpg" in names
+        assert "frames/f00000500.jpg" in names
+        assert "audio.m4a" in names or "audio.aac" in names
+        assert "meta.json" in names
+        meta = json.loads(archive.read("meta.json").decode("utf-8"))
+        assert meta["id"] == "seg-1"
+        assert meta["frames"] == 2
+
+    # 아직 폰에서 올라오지 않은 구간은 404 (재생부터 하라고 알려 준다)
+    _send_index(client, [_entry("seg-1"), _entry("seg-9", started_at=1764402700000)])
+    missing = client.get("/api/cctv/recordings/download?device=rec-dev&segment=seg-9")
+    assert missing.status_code == 404
+    # 로그인하지 않으면 내려받기도 안 된다
+    client.cookies.clear()
+    assert client.get("/api/cctv/recordings/download?device=rec-dev&segment=seg-1").status_code == 401
+
+
+def test_viewer_page_has_recording_download_and_delete(client):
+    _password_from_config()
+    _login(client)
+    page = client.get("/cctv").text
+    assert "⬇ 내려받기" in page
+    assert "🗑 지우기" in page
+    assert "/api/cctv/recordings/download" in page
+    assert "/api/cctv/recordings/delete" in page
+
+
+def _settings_payload(**extra):
+    settings = {
+        "server": "https://168.110.24.43.sslip.io",
+        "device_name": "거실 4.4폰",
+        "quality": "mid",
+        "fps": 3,
+        "auto_start": True,
+        "auto_update": True,
+        "record_enabled": True,
+        "storage_gb": 2,
+        "preview_enabled": True,
+        "flash": False,
+        "camera": "back",
+    }
+    settings.update(extra)
+    return settings
+
+
+def test_settings_backups_save_list_load_delete(client):
+    _password_from_config()
+    headers = _camera_headers()
+
+    empty = client.get("/api/apps/cctv/settings-backups", headers=headers)
+    assert empty.status_code == 200
+    assert empty.json()["count"] == 0
+
+    saved = client.post(
+        "/api/apps/cctv/settings-backups",
+        json={"name": "거실 설정", "device_name": "거실 4.4폰", "settings": _settings_payload()},
+        headers=headers,
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["created"] is True
+    backup_id = saved.json()["backup"]["id"]
+    assert saved.json()["backup"]["keys"] == 11
+
+    # 같은 이름으로 다시 저장하면 덮어쓰기
+    again = client.post(
+        "/api/apps/cctv/settings-backups",
+        json={"name": "거실 설정", "device_name": "거실 4.4폰", "settings": _settings_payload(storage_gb=8)},
+        headers=headers,
+    )
+    assert again.status_code == 200
+    assert again.json()["created"] is False
+    assert again.json()["backup"]["id"] == backup_id
+
+    listing = client.get("/api/apps/cctv/settings-backups", headers=headers).json()
+    assert listing["count"] == 1
+    assert listing["backups"][0]["name"] == "거실 설정"
+    assert "settings" not in listing["backups"][0]      # 목록에는 본문을 싣지 않는다
+
+    detail = client.get("/api/apps/cctv/settings-backups/" + backup_id, headers=headers)
+    assert detail.status_code == 200
+    assert detail.json()["backup"]["settings"]["storage_gb"] == 8
+    assert detail.json()["backup"]["settings"]["device_name"] == "거실 4.4폰"
+
+    deleted = client.delete("/api/apps/cctv/settings-backups/" + backup_id, headers=headers)
+    assert deleted.status_code == 200
+    assert client.get("/api/apps/cctv/settings-backups", headers=headers).json()["count"] == 0
+    assert client.get("/api/apps/cctv/settings-backups/" + backup_id, headers=headers).status_code == 404
+    assert client.delete("/api/apps/cctv/settings-backups/" + backup_id, headers=headers).status_code == 404
+
+
+def test_settings_backups_need_camera_token_and_valid_body(client):
+    _password_from_config()
+    assert client.get("/api/apps/cctv/settings-backups").status_code == 401
+    assert client.post("/api/apps/cctv/settings-backups", json={"settings": {}}).status_code == 401
+    headers = _camera_headers()
+    assert client.post("/api/apps/cctv/settings-backups", json={"settings": "nope"}, headers=headers).status_code == 400
+    # 이름을 비워도 날짜로 채워 저장한다
+    auto = client.post(
+        "/api/apps/cctv/settings-backups",
+        json={"name": "", "settings": {"quality": "high"}},
+        headers=headers,
+    )
+    assert auto.status_code == 200
+    assert auto.json()["backup"]["name"].startswith("백업 ")
+
+
+def test_settings_backups_are_stored_outside_the_autodial_db(client, tmp_path):
+    """설정 백업은 /data/cctv_settings_backups 에 따로 저장된다(자동 발신 DB·매크로·녹화와 분리)."""
+    _password_from_config()
+    client.post(
+        "/api/apps/cctv/settings-backups",
+        json={"name": "분리 확인", "settings": {"quality": "low"}},
+        headers=_camera_headers(),
+    )
+    path = config.CCTV_SETTINGS_BACKUP_DIR / "cctv" / "backups.json"
+    assert path.is_file()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["app_id"] == "cctv"
+    assert data["backups"][0]["name"] == "분리 확인"
+    # 자동 발신 DB·매크로 백업 폴더는 만들어지지도 건드려지지도 않는다
+    assert not (config.MACRO_BACKUP_DIR / "cctv").exists()
