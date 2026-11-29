@@ -1237,3 +1237,18 @@ def test_settings_backups_are_stored_outside_the_autodial_db(client, tmp_path):
     assert data["backups"][0]["name"] == "분리 확인"
     # 자동 발신 DB·매크로 백업 폴더는 만들어지지도 건드려지지도 않는다
     assert not (config.MACRO_BACKUP_DIR / "cctv").exists()
+
+
+def test_viewer_shows_charging_state_text(client):
+    """v1.0.8: 뷰어도 배터리 옆에 충전중/충전완료를 구분해 보여 준다."""
+    _password_from_config()
+    _login(client)
+    page = client.get("/cctv").text
+    assert "batteryHint" in page
+    assert "충전중" in page
+    assert "충전완료" in page
+    # 하트비트로 온 충전 상세 상태가 /api/cctv/status 에 실린다
+    _heartbeat(client, "rec-dev", "거실 폰", battery=87, charging=True, charging_status=2)
+    status = client.get("/api/cctv/status?device=rec-dev").json()
+    assert status["charging"] is True
+    assert status["charging_status"] == 2

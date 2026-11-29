@@ -747,12 +747,20 @@ VIEWER_HTML = """<!DOCTYPE html>
 
   var flashOn = false;
 
+  /** 배터리 옆 문구 — 충전중(2)/충전완료(5)를 방전과 구분해 보여 준다(v1.0.8). */
+  function batteryHint(charging, status) {
+    if (status === 5) return ' ⚡충전완료';
+    if (status === 2) return ' ⚡충전중';
+    if (charging) return ' ⚡충전중';
+    return '';
+  }
+
   function applyStatus(s) {
     var online = !!s.camera_online;
     $('dot').className = 'dot ' + (online ? 'on' : 'off');
     $('conn').textContent = online ? '카메라 연결됨' : '카메라 오프라인';
     $('battery').textContent = (s.battery === null || s.battery === undefined)
-      ? '-' : (s.battery + '%' + (s.charging ? ' ⚡' : ''));
+      ? '-' : (s.battery + '%' + batteryHint(s.charging, s.charging_status));
     $('lastframe').textContent = '영상 ' + fmtAgo(s.last_frame_sec_ago);
     $('devname').textContent = s.device_name || '-';
     $('quality').textContent = qualityText[s.quality] || s.quality || '-';

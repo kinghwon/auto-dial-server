@@ -791,6 +791,7 @@ def cctv_status(request: Request, device: Optional[str] = None):
             "viewer_window_sec": float(getattr(config, "CCTV_VIEWER_ACTIVE_SEC", 10) or 10),
             "battery": None,
             "charging": None,
+            "charging_status": None,
             "camera": None,
             "flash": None,
             "quality": None,
@@ -983,6 +984,7 @@ def _device_summary(device: _Device) -> dict:
         "viewer_streams": streams,
         "battery": camera.get("battery"),
         "charging": camera.get("charging"),
+        "charging_status": camera.get("charging_status"),
         "camera": camera.get("camera"),
         "flash": camera.get("flash"),
         "quality": camera.get("quality"),
@@ -1345,6 +1347,7 @@ async def cctv_camera_heartbeat(
         for field in (
             "battery",
             "charging",
+            "charging_status",
             "camera",
             "flash",
             "quality",
