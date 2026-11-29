@@ -178,6 +178,26 @@ VIEWER_HTML = """<!DOCTYPE html>
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   .msg { font-size: 12.5px; margin-top: 8px; min-height: 16px; color: #7dd3a0; }
   .msg.err { color: #ff9aa8; }
+
+  /* 폰에 저장된 녹화(구간) 목록·재생 */
+  .reclist {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 6px;
+    max-height: 260px; overflow-y: auto; -webkit-overflow-scrolling: touch;
+  }
+  @media (max-width: 430px) { .reclist { grid-template-columns: 1fr; } }
+  .recitem {
+    text-align: left; padding: 9px 11px; font-size: 12.5px; border-radius: 9px; cursor: pointer;
+    border: 1px solid #2a3241; background: #141922; color: #dfe5ee; line-height: 1.45;
+  }
+  .recitem.on { border-color: #3b6bd6; background: #1b2b4d; color: #eaf1ff; }
+  .recitem .rt { font-weight: 700; font-size: 13px; }
+  .recitem .rm { color: #93a0b4; font-size: 11.5px; }
+  .recstage {
+    background: #000; border-radius: 10px; overflow: hidden; margin-top: 10px;
+    display: flex; align-items: center; justify-content: center; min-height: 160px;
+  }
+  .recstage img { display: block; max-width: 100%; max-height: 62vh; }
+  #recSeek { accent-color: #3b82f6; height: 26px; }
   details summary { cursor: pointer; font-size: 13px; color: #cfd6e2; font-weight: 600; }
   body.fullscreen .stage { position: fixed; inset: 0; z-index: 50; border-radius: 0; border: 0; }
   body.fullscreen .stage img { height: auto; object-fit: contain; }
@@ -245,6 +265,28 @@ VIEWER_HTML = """<!DOCTYPE html>
       <span>· 화면 <span class="val" id="screen">-</span></span>
       <span>· 앱 <span class="val" id="appv">-</span></span>
       <span>· <span id="streamState">-</span></span>
+    </div>
+
+    <div class="card" style="margin-top:8px">
+      <details id="recDetails">
+        <summary>🎞 녹화 보기 (폰에 저장된 영상 · 소리)</summary>
+        <p style="margin-top:10px">폰 저장소에 쌓인 녹화입니다. 구간을 고르면 폰이 그 구간을 보내 주고, 사진과 소리를 맞춰 재생합니다.</p>
+        <div class="row" style="margin-bottom:8px">
+          <button class="act" id="btnRecReload" type="button">↻ 목록 새로 고침</button>
+          <span class="val" id="recInfo">-</span>
+        </div>
+        <div class="reclist" id="recList"></div>
+        <div id="recPlayer" style="display:none">
+          <div class="recstage"><img id="recFrame" alt="녹화 화면"></div>
+          <div class="row" style="margin-top:8px; gap:8px">
+            <button class="act primary" id="btnRecPlay" type="button">▶ 재생</button>
+            <input type="range" id="recSeek" min="0" max="1000" step="1" value="0" style="flex:1">
+            <span class="val mono" id="recTime">0:00 / 0:00</span>
+          </div>
+          <audio id="recAudio" preload="auto" controls style="width:100%;margin-top:8px;display:none"></audio>
+          <div class="msg" id="recMsg"></div>
+        </div>
+      </details>
     </div>
 
     <div class="card" style="margin-top:8px">
@@ -354,6 +396,8 @@ VIEWER_HTML = """<!DOCTYPE html>
     saveSelected(key);
     statusSeq = -1;
     rot = rotationFor(key);
+    // 기기를 바꾸면 다른 폰의 녹화 화면은 닫는다.
+    if (typeof stopRecPlayback === 'function') stopRecPlayback(true);
     var rotateBtn = $('btnRotate');
     if (rotateBtn) rotateBtn.textContent = '🔄 회전 ' + rot + '°';
     renderTabs();
@@ -911,6 +955,266 @@ VIEWER_HTML = """<!DOCTYPE html>
       })
       .catch(function (e) { setMsg(e.message, true); });
   });
+
+  // ---- 폰에 저장된 녹화 보기(사진 + 소리 싱크 재생) ------------------------
+  // 폰 저장소가 원본이다. 구간을 고르면 서버가 폰에 요청하고, 폰이 zip 으로 올린 뒤
+  // 서버가 풀어 둔 프레임·소리를 브라우저에서 맞춰 재생한다.
+  var rec = {
+    seg: '', playing: false, frames: [], duration: 0, startedAt: 0, audio: false,
+    timer: 0, pollTimer: 0, idx: -1, pos: 0, lastTick: 0
+  };
+
+  function recUrl(path) {
+    var q = '?device=' + encodeURIComponent(selected);
+    if (rec.seg) q += '&segment=' + encodeURIComponent(rec.seg);
+    return path + q;
+  }
+
+  function fmtBytes(bytes) {
+    var n = Number(bytes || 0);
+    if (n >= 1073741824) return (n / 1073741824).toFixed(2) + 'GB';
+    if (n >= 1048576) return (n / 1048576).toFixed(1) + 'MB';
+    if (n >= 1024) return Math.round(n / 1024) + 'KB';
+    return n + 'B';
+  }
+
+  function fmtClock(ms) {
+    var total = Math.max(0, Math.floor(Number(ms || 0) / 1000));
+    var m = Math.floor(total / 60);
+    return m + ':' + ('0' + (total % 60)).slice(-2);
+  }
+
+  function fmtWhen(ms) {
+    if (!ms) return '-';
+    var d = new Date(Number(ms));
+    var p = function (n) { return (n < 10 ? '0' : '') + n; };
+    return (d.getMonth() + 1) + '월 ' + d.getDate() + '일 ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+
+  function loadRecList() {
+    var box = $('recList');
+    if (!box) return;
+    fetch('/api/cctv/recordings?device=' + encodeURIComponent(selected), { credentials: 'same-origin', cache: 'no-store' })
+      .then(function (r) { if (r.status === 401) location.href = '/cctv'; return r.json(); })
+      .then(function (j) {
+        var items = (j && j.recordings) || [];
+        if (!j || !j.device) {
+          $('recInfo').textContent = '기기가 없습니다.';
+        } else if (!items.length) {
+          $('recInfo').textContent = (j.recording ? '저장 중 · ' : '') + '아직 폰에 저장된 녹화가 없습니다.';
+        } else {
+          $('recInfo').textContent = '구간 ' + items.length + '개 · ' + fmtBytes(j.total_bytes)
+            + (j.capacity_bytes ? (' / ' + fmtBytes(j.capacity_bytes)) : '')
+            + (j.recording ? ' · 저장 중' : '');
+        }
+        box.innerHTML = '';
+        // 최근 구간이 위로 오게(폰 목록은 오래된 것 → 최근 것)
+        items.slice().reverse().forEach(function (item) {
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'recitem' + (item.id === rec.seg ? ' on' : '');
+          btn.setAttribute('data-seg', item.id);
+          var title = document.createElement('div');
+          title.className = 'rt';
+          title.textContent = fmtWhen(item.started_at) + ' · ' + fmtClock(item.duration_ms);
+          var meta = document.createElement('div');
+          meta.className = 'rm';
+          meta.textContent = '사진 ' + (item.frames || 0) + '장 · ' + fmtBytes(item.bytes)
+            + (item.has_audio ? ' · 🔈 소리' : ' · 소리 없음');
+          btn.appendChild(title);
+          btn.appendChild(meta);
+          btn.addEventListener('click', function () { openRecording(item); });
+          box.appendChild(btn);
+        });
+      })
+      .catch(function () { $('recInfo').textContent = '목록을 받지 못했습니다.'; });
+  }
+
+  function setRecMsg(text, isErr) {
+    var box = $('recMsg');
+    if (!box) return;
+    box.textContent = text || '';
+    box.className = 'msg' + (isErr ? ' err' : '');
+  }
+
+  function stopRecPlayback(clearSource) {
+    rec.playing = false;
+    if (rec.timer) { cancelAnimationFrame(rec.timer); rec.timer = 0; }
+    if (rec.pollTimer) { clearTimeout(rec.pollTimer); rec.pollTimer = 0; }
+    var audio = $('recAudio');
+    if (audio) {
+      try { audio.pause(); } catch (e) {}
+      if (clearSource) { try { audio.removeAttribute('src'); audio.load(); } catch (e) {} }
+    }
+    if ($('btnRecPlay')) $('btnRecPlay').textContent = '▶ 재생';
+  }
+
+  function openRecording(item) {
+    stopRecPlayback(true);
+    rec.seg = item.id;
+    rec.startedAt = item.started_at || 0;
+    rec.frames = [];
+    rec.idx = -1;
+    rec.pos = 0;
+    rec.duration = Math.max(1000, Number(item.duration_ms || 0));
+    $('recPlayer').style.display = '';
+    $('recAudio').style.display = 'none';
+    $('recFrame').removeAttribute('src');
+    setRecMsg('폰에 이 구간을 요청했습니다. 잠시만 기다려 주세요…');
+    Array.prototype.forEach.call($('recList').querySelectorAll('.recitem'), function (btn) {
+      btn.className = 'recitem' + (btn.getAttribute('data-seg') === rec.seg ? ' on' : '');
+    });
+    post('/api/cctv/recordings/request', { segment: rec.seg, device: selected })
+      .then(function (j) {
+        if (j.state === 'ready') { checkRecStatus(false); return; }
+        checkRecStatus(true);
+      })
+      .catch(function (e) { setRecMsg(e.message, true); });
+  }
+
+  function checkRecStatus(isPoll) {
+    if (!rec.seg) return;
+    if (rec.pollTimer) { clearTimeout(rec.pollTimer); rec.pollTimer = 0; }
+    fetch(recUrl('/api/cctv/recordings/status'), { credentials: 'same-origin', cache: 'no-store' })
+      .then(function (r) { if (r.status === 401) location.href = '/cctv'; return r.json(); })
+      .then(function (s) {
+        if (s.state === 'ready') {
+          rec.frames = s.frames || [];
+          rec.audio = !!s.audio;
+          if (s.duration_ms) rec.duration = Math.max(1000, Number(s.duration_ms));
+          if (s.started_at) rec.startedAt = s.started_at;
+          setupRecPlayer();
+          return;
+        }
+        var waited = Number(s.waited_sec || 0);
+        if (s.state === 'queued') {
+          setRecMsg('요청을 보냈습니다. 폰이 준비하는 중… (' + waited + '초)');
+        } else if (s.state === 'uploading') {
+          setRecMsg('폰이 녹화를 보내는 중… (' + waited + '초)');
+        } else if (s.state === 'missing') {
+          setRecMsg('그 구간이 폰에 없습니다. 목록을 새로 고쳐 주세요.', true);
+          return;
+        } else {
+          setRecMsg(s.error || (isPoll ? '아직 준비되지 않았습니다.' : '구간을 다시 선택해 주세요.'));
+        }
+        if (waited > 90) {
+          setRecMsg('폰이 시간 안에 보내지 못했습니다. 잠시 뒤 다시 눌러 주세요.', true);
+          return;
+        }
+        rec.pollTimer = setTimeout(function () { checkRecStatus(true); }, 2000);
+      })
+      .catch(function () { rec.pollTimer = setTimeout(function () { checkRecStatus(true); }, 3000); });
+  }
+
+  function setupRecPlayer() {
+    var audio = $('recAudio');
+    if (rec.audio) {
+      audio.style.display = '';
+      audio.src = recUrl('/api/cctv/recordings/audio') + '&v=' + (rec.startedAt || 0);
+      setRecMsg('소리와 사진을 맞춰 재생합니다. ▶ 재생을 누르세요.');
+    } else {
+      audio.style.display = 'none';
+      setRecMsg(rec.frames.length
+        ? ('사진 ' + rec.frames.length + '장 (소리 없음) · ▶ 를 누르면 사진으로 재생합니다.')
+        : '이 구간에 사진이 없습니다.');
+    }
+    rec.pos = 0;
+    rec.idx = -1;
+    $('recSeek').max = String(rec.duration);
+    $('recSeek').value = '0';
+    $('recTime').textContent = '0:00 / ' + fmtClock(rec.duration);
+    showRecFrameAt(0);
+  }
+
+  function recFrameUrl(offset) {
+    return recUrl('/api/cctv/recordings/frame') + '&offset=' + offset + '&v=' + (rec.startedAt || 0);
+  }
+
+  function showRecFrameAt(ms) {
+    if (!rec.frames.length) return;
+    var idx = 0;
+    for (var i = 0; i < rec.frames.length; i++) {
+      if (rec.frames[i] <= ms) { idx = i; } else { break; }
+    }
+    if (idx === rec.idx) return;
+    rec.idx = idx;
+    $('recFrame').src = recFrameUrl(rec.frames[idx]);
+    // 다음 몇 장은 미리 받아 두어 재생이 끊기지 않게 한다.
+    for (var k = idx + 1; k <= idx + 3 && k < rec.frames.length; k++) {
+      var pre = new Image();
+      pre.src = recFrameUrl(rec.frames[k]);
+    }
+  }
+
+  function recTick() {
+    if (!rec.playing) return;
+    var audio = $('recAudio');
+    var ms;
+    if (rec.audio && audio && audio.getAttribute('src')) {
+      ms = audio.currentTime * 1000;
+    } else {
+      var now = Date.now();
+      if (rec.lastTick) rec.pos += (now - rec.lastTick);
+      rec.lastTick = now;
+      ms = rec.pos;
+    }
+    if (ms >= rec.duration) {
+      ms = rec.duration;
+      rec.pos = ms;
+      showRecFrameAt(ms);
+      $('recSeek').value = String(ms);
+      $('recTime').textContent = fmtClock(ms) + ' / ' + fmtClock(rec.duration);
+      stopRecPlayback(false);
+      return;
+    }
+    $('recSeek').value = String(Math.round(ms));
+    $('recTime').textContent = fmtClock(ms) + ' / ' + fmtClock(rec.duration);
+    showRecFrameAt(ms);
+    rec.timer = requestAnimationFrame(recTick);
+  }
+
+  if ($('btnRecPlay')) {
+    $('btnRecPlay').addEventListener('click', function () {
+      if (rec.playing) { stopRecPlayback(false); return; }
+      if (!rec.frames.length) { setRecMsg('재생할 사진이 없습니다.', true); return; }
+      rec.playing = true;
+      rec.lastTick = 0;
+      $('btnRecPlay').textContent = '⏸ 멈춤';
+      var audio = $('recAudio');
+      if (rec.audio && audio && audio.getAttribute('src')) {
+        try {
+          audio.currentTime = (Number($('recSeek').value) || 0) / 1000;
+          audio.play();
+        } catch (e) {}
+      }
+      rec.timer = requestAnimationFrame(recTick);
+    });
+    $('recAudio').addEventListener('ended', function () {
+      rec.pos = rec.duration;
+      stopRecPlayback(false);
+    });
+    $('recAudio').addEventListener('error', function () {
+      if (!rec.audio) return;
+      rec.audio = false;
+      $('recAudio').style.display = 'none';
+      setRecMsg('소리를 재생하지 못해 사진만 재생합니다.', true);
+    });
+    $('recSeek').addEventListener('input', function () {
+      var ms = Number(this.value) || 0;
+      rec.pos = ms;
+      rec.lastTick = 0;
+      var audio = $('recAudio');
+      if (rec.audio && audio && audio.getAttribute('src')) {
+        try { audio.currentTime = ms / 1000; } catch (e) {}
+      }
+      showRecFrameAt(ms);
+      $('recTime').textContent = fmtClock(ms) + ' / ' + fmtClock(rec.duration);
+    });
+    $('btnRecReload').addEventListener('click', function () { loadRecList(); });
+    $('recDetails').addEventListener('toggle', function () {
+      if (this.open) loadRecList();
+    });
+  }
 
   $('btnRotate').textContent = '🔄 회전 ' + rot + '°';
   layoutVideo();

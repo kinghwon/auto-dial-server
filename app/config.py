@@ -56,6 +56,11 @@ CCTV_SESSION_HOURS = int(os.getenv("CCTV_SESSION_HOURS", "72"))
 CCTV_MAX_FRAME_BYTES = int(os.getenv("CCTV_MAX_FRAME_BYTES", str(4 * 1024 * 1024)))
 # 폰 앱에 알려 주는 하트비트 주기(초)
 CCTV_HEARTBEAT_SEC = int(os.getenv("CCTV_HEARTBEAT_SEC", "4"))
+# 폰이 보내 준 녹화(구간)를 뷰어가 재생할 수 있게 잠시 풀어 두는 폴더.
+# 자동 발신 DB(/data/autodialer.db)와 매크로 백업(macro_backups)과는 완전히 별개다.
+CCTV_RECORDING_DIR = Path(os.getenv("CCTV_RECORDING_DIR") or (DATA_DIR / "cctv_recordings"))
+# 뷰어 재생용으로 서버에 잠시 보관하는 녹화 사본의 전체 용량 상한(MB). 넘으면 오래된 구간부터 지운다.
+CCTV_RECORDING_CACHE_MB = int(os.getenv("CCTV_RECORDING_CACHE_MB", "2048"))
 
 TZ_NAME = os.getenv("APP_TZ", "Asia/Seoul")
 TZ = ZoneInfo(TZ_NAME)

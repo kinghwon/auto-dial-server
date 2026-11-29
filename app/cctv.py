@@ -21,14 +21,17 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
+import shutil
 import threading
 import time
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 from . import cctv_page, config
@@ -61,6 +64,18 @@ LOG_MAX_LINES = 1000
 LOG_MAX_LINES_PER_POST = 200
 # 로그 한 줄(스택트레이스는 여러 줄) 최대 길이
 LOG_MAX_CHARS = 4000
+
+# --- 폰에 저장된 녹화(사진 프레임 + 소리) --------------------------------------
+# 구간 이름은 폰이 만든 값(예: seg-1764402612345). 경로에 쓰이므로 모양을 검사한다.
+RECORDING_ID_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z_-]{0,47}$")
+# 한 기기가 알려 줄 수 있는 구간(목록) 수 상한
+RECORDING_MAX_ENTRIES = 500
+# 폰이 올리는 녹화 zip 최대 크기(바이트)
+RECORDING_MAX_ZIP_BYTES = 400 * 1024 * 1024
+# 뷰어가 요청한 녹화가 이 시간(초) 안에 올라오지 않으면 요청을 버린다.
+RECORDING_REQUEST_TIMEOUT_SEC = 180
+# 서버가 zip 에서 풀어 주는 파일 수·바이트 상한(안전장치)
+RECORDING_MAX_FILES = 20000
 
 
 def _now() -> float:
@@ -223,6 +238,15 @@ class _Device:
         self.viewer_last = 0.0
         self.viewer_streams = 0
         self.frames_from_camera = 0
+        # 폰이 알려 준 녹화 목록(구간)과 뷰어가 요청한 구간
+        self.recordings: list[dict] = []
+        self.recordings_at = 0.0
+        self.recordings_total = 0
+        self.recordings_capacity = 0
+        self.recording_request: Optional[dict] = None
+        self.recording_error = ""
+        # 뷰어 재생용으로 풀어 둔 구간: id -> {dir, frames, audio, started_at, bytes, at}
+        self.recording_cache: dict[str, dict] = {}
 
     @property
     def name(self) -> str:
@@ -241,6 +265,13 @@ class _Device:
         self.viewer_last = 0.0
         self.viewer_streams = 0
         self.frames_from_camera = 0
+        self.recordings = []
+        self.recordings_at = 0.0
+        self.recordings_total = 0
+        self.recordings_capacity = 0
+        self.recording_request = None
+        self.recording_error = ""
+        self.recording_cache = {}
 
 
 class _Registry:
@@ -384,6 +415,162 @@ def _append_logs(
         if len(_state.logs) > LOG_MAX_LINES:
             del _state.logs[: len(_state.logs) - LOG_MAX_LINES]
     return accepted
+
+
+# --------------------------------------------------------------------------
+# 폰에 저장된 녹화(구간) — 목록은 메모리에, 재생용 사본만 디스크에 잠시 둔다
+#
+#   · 원본은 폰 저장소다. 뷰어가 한 구간을 고르면 폰이 zip 으로 올려 주고,
+#     서버는 그것을 풀어 프레임·소리를 뷰어에 내준다(용량 상한을 두고 오래된 것부터 지운다).
+#   · 자동 발신 DB(/data/autodialer.db)와 macro_backups 는 건드리지 않는다.
+# --------------------------------------------------------------------------
+def _recording_root() -> Path:
+    root = getattr(config, "CCTV_RECORDING_DIR", None)
+    if root is None:
+        root = Path(config.DATA_DIR) / "cctv_recordings"
+    return Path(root)
+
+
+def _recording_cache_limit_bytes() -> int:
+    try:
+        return max(0, int(getattr(config, "CCTV_RECORDING_CACHE_MB", 2048) or 0)) * 1024 * 1024
+    except (TypeError, ValueError):
+        return 0
+
+
+def valid_recording_id(value) -> str:
+    """폰이 만든 구간 이름(seg-1764402612345)인지 확인한다(경로 탈출 방지)."""
+    text = str(value or "").strip()
+    return text if RECORDING_ID_RE.match(text) else ""
+
+
+def _dir_bytes(path: Path) -> int:
+    total = 0
+    try:
+        for item in path.rglob("*"):
+            if item.is_file():
+                try:
+                    total += item.stat().st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def _drop_cached_recording(device: "_Device", segment: str) -> None:
+    entry = device.recording_cache.pop(segment, None)
+    if not entry:
+        return
+    shutil.rmtree(entry.get("dir"), ignore_errors=True)
+
+
+def _prune_recording_cache() -> None:
+    """서버 사본 전체가 상한을 넘으면 가장 오래 전에 풀어 둔 구간부터 지운다."""
+    limit = _recording_cache_limit_bytes()
+    if limit <= 0:
+        return
+    with _state.lock:
+        entries = []
+        for device in _state.devices.values():
+            for segment, entry in device.recording_cache.items():
+                entries.append((float(entry.get("at") or 0), device, segment, entry))
+    entries.sort(key=lambda item: item[0])
+    total = sum(int(entry.get("bytes") or 0) for _, _, _, entry in entries)
+    for _, device, segment, entry in entries:
+        if total <= limit:
+            break
+        with _state.lock:
+            _drop_cached_recording(device, segment)
+        total -= int(entry.get("bytes") or 0)
+
+
+def _extract_recording(zip_path: Path, target: Path) -> dict:
+    """폰이 올린 zip 을 풀어 프레임·소리로 나눈다(안전한 이름만 받는다)."""
+    frames: list[int] = []
+    frames_dir = target / "frames"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    audio_path: Optional[Path] = None
+    audio_name = ""
+    audio_type = "audio/aac"
+    started_at = 0
+    duration_ms = 0
+    written = 0
+    extracted = 0
+    max_bytes = max(RECORDING_MAX_ZIP_BYTES, 1) * 2
+    try:
+        with zipfile.ZipFile(zip_path) as archive:
+            for info in archive.infolist():
+                if info.is_dir() or written >= RECORDING_MAX_FILES or extracted > max_bytes:
+                    continue
+                name = info.filename.replace("\\", "/")
+                if not name or name.startswith("/") or ".." in name.split("/"):
+                    continue
+                base = name.rsplit("/", 1)[-1]
+                lower = base.lower()
+                if lower.startswith("f") and lower.endswith(".jpg") and lower[1:-4].isdigit():
+                    offset = int(lower[1:-4])
+                    with archive.open(info) as src, open(frames_dir / ("f%08d.jpg" % offset), "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    frames.append(offset)
+                    extracted += max(0, int(info.file_size or 0))
+                    written += 1
+                elif lower in ("audio.aac", "audio.m4a", "audio.mp4") and audio_path is None:
+                    audio_name = "audio.m4a" if lower.endswith(("m4a", "mp4")) else "audio.aac"
+                    audio_type = "audio/mp4" if audio_name.endswith("m4a") else "audio/aac"
+                    audio_path = target / audio_name
+                    with archive.open(info) as src, open(audio_path, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    extracted += max(0, int(info.file_size or 0))
+                    written += 1
+                elif lower == "meta.json":
+                    try:
+                        meta = json.loads(archive.read(info).decode("utf-8"))
+                        started_at = int(meta.get("started_at") or 0)
+                        duration_ms = int(meta.get("duration_ms") or 0)
+                    except (ValueError, TypeError, OSError):
+                        started_at = int(started_at or 0)
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise HTTPException(status_code=400, detail="녹화 zip 을 풀지 못했습니다.") from exc
+    frames.sort()
+    if not duration_ms and frames:
+        duration_ms = int(frames[-1]) + 1
+    return {
+        "frames": frames,
+        "audio": audio_path is not None and audio_path.is_file(),
+        "audio_name": audio_name or "audio.aac",
+        "audio_type": audio_type,
+        "started_at": started_at,
+        "duration_ms": duration_ms,
+        "bytes": _dir_bytes(target),
+    }
+
+
+def _media_response(request: Request, path: Path, media_type: str, cache_seconds: int = 86400) -> Response:
+    """녹화 프레임·소리 파일을 내준다(Range 요청도 받아 준다 — 소리 되감기)."""
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="파일이 없습니다.")
+    size = path.stat().st_size
+    headers = {"Cache-Control": "private, max-age={}".format(cache_seconds), "Accept-Ranges": "bytes"}
+    range_header = (request.headers.get("range") or "").strip()
+    if range_header.lower().startswith("bytes=") and size > 0:
+        spec = range_header[6:].split(",")[0].strip()
+        start_text, _, end_text = spec.partition("-")
+        try:
+            start = int(start_text) if start_text else 0
+            end = int(end_text) if end_text else size - 1
+        except ValueError:
+            start, end = 0, size - 1
+        start = max(0, min(start, size - 1))
+        end = max(start, min(end, size - 1))
+        length = end - start + 1
+        with open(path, "rb") as handle:
+            handle.seek(start)
+            chunk = handle.read(length)
+        headers["Content-Range"] = "bytes {}-{}/{}".format(start, end, size)
+        headers["Content-Length"] = str(len(chunk))
+        return Response(content=chunk, status_code=206, media_type=media_type, headers=headers)
+    return Response(content=path.read_bytes(), media_type=media_type, headers=headers)
 
 
 # --------------------------------------------------------------------------
@@ -615,6 +802,10 @@ def cctv_status(request: Request, device: Optional[str] = None):
             "last_frame_sec_ago": None,
             "frame_seq": 0,
             "log_lines": 0,
+            "recording": None,
+            "recorded_segments": 0,
+            "recorded_bytes": 0,
+            "storage_limit_bytes": 0,
             "server_time": time.strftime("%Y-%m-%d %H:%M:%S"),
             "camera_token_hint": data["camera_token"][:4] + "…" + data["camera_token"][-4:],
             "username": data.get("username", "admin"),
@@ -802,6 +993,11 @@ def _device_summary(device: _Device) -> dict:
         "last_frame_sec_ago": round(_now() - frame_at) if frame_at else None,
         "frame_seq": frame_seq,
         "frames_from_camera": frames,
+        # 폰 저장(로컬 녹화) 상태
+        "recording": bool(camera.get("recording")),
+        "recorded_segments": len(device.recordings),
+        "recorded_bytes": device.recordings_total,
+        "storage_limit_bytes": device.recordings_capacity,
     }
 
 
@@ -832,6 +1028,169 @@ async def cctv_settings(request: Request):
         response = JSONResponse(result)
         _set_cookie(response, request, token, max_age=max(60, exp - int(_now())))
     return response
+
+
+# --- 녹화(폰에 저장된 것) 뷰어 API ------------------------------------------
+@router.get("/api/cctv/recordings")
+def cctv_recordings(request: Request, device: Optional[str] = None):
+    """폰에 저장된 녹화 구간 목록(오래된 것 → 최근 것)."""
+    require_viewer(request)
+    with _state.lock:
+        target = _state.pick(device)
+        if target is None:
+            return {
+                "ok": True,
+                "device": None,
+                "device_name": None,
+                "count": 0,
+                "recordings": [],
+                "total_bytes": 0,
+                "capacity_bytes": 0,
+                "recording": False,
+                "index_age_sec": None,
+                "server_time": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+        items = []
+        for item in target.recordings:
+            entry = dict(item)
+            cached = target.recording_cache.get(item.get("id"))
+            entry["cached"] = bool(cached)
+            entry["cache_frames"] = len(cached.get("frames") or []) if cached else 0
+            items.append(entry)
+        result = {
+            "ok": True,
+            "device": target.key,
+            "device_name": target.name,
+            "count": len(items),
+            "recordings": items,
+            "total_bytes": target.recordings_total,
+            "capacity_bytes": target.recordings_capacity,
+            "recording": bool(target.camera.get("recording")),
+            "index_age_sec": round(_now() - target.recordings_at) if target.recordings_at else None,
+            "server_time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+    return result
+
+
+@router.post("/api/cctv/recordings/request")
+async def cctv_recordings_request(request: Request, device: Optional[str] = None):
+    """뷰어가 고른 구간을 폰에 요청한다(다음 하트비트에 폰이 zip 으로 올린다)."""
+    require_viewer(request)
+    try:
+        body = await request.json()
+    except ValueError:
+        body = {}
+    body = body if isinstance(body, dict) else {}
+    segment = valid_recording_id(body.get("segment"))
+    if not segment:
+        raise HTTPException(status_code=400, detail="구간 이름이 올바르지 않습니다.")
+    with _state.lock:
+        target = _state.pick(device or body.get("device"))
+        if target is None:
+            raise HTTPException(status_code=404, detail="등록된 기기가 없습니다.")
+        if segment in target.recording_cache:
+            return {"ok": True, "state": "ready", "segment": segment, "device": target.key}
+        if not any(item.get("id") == segment for item in target.recordings):
+            raise HTTPException(status_code=404, detail="그 구간이 폰에 없습니다. 목록을 새로 고쳐 주세요.")
+        target.recording_request = {"segment": segment, "at": _now()}
+        target.recording_error = ""
+        target_key = target.key
+    logger.info("CCTV 녹화 요청: %s / %s", target_key, segment)
+    return {"ok": True, "state": "queued", "segment": segment, "device": target_key}
+
+
+@router.get("/api/cctv/recordings/status")
+def cctv_recordings_status(
+    request: Request,
+    segment: str = Query(default=""),
+    device: Optional[str] = None,
+):
+    """뷰어가 고른 구간이 올라왔는지 알려 준다(준비되면 프레임 목록까지)."""
+    require_viewer(request)
+    rid = valid_recording_id(segment)
+    if not rid:
+        raise HTTPException(status_code=400, detail="구간 이름이 올바르지 않습니다.")
+    with _state.lock:
+        target = _state.pick(device)
+        if target is None:
+            raise HTTPException(status_code=404, detail="등록된 기기가 없습니다.")
+        cached = target.recording_cache.get(rid)
+        pending = target.recording_request or {}
+        waiting = pending.get("segment") == rid
+        waited = round(_now() - float(pending.get("at") or 0)) if waiting else None
+        error = target.recording_error if waiting else ""
+        known = any(item.get("id") == rid for item in target.recordings)
+        if cached:
+            result = {
+                "state": "ready",
+                "segment": rid,
+                "device": target.key,
+                "started_at": cached.get("started_at") or 0,
+                "duration_ms": cached.get("duration_ms") or 0,
+                "frames": cached.get("frames") or [],
+                "audio": bool(cached.get("audio")),
+                "bytes": cached.get("bytes") or 0,
+            }
+        elif waiting:
+            result = {
+                "state": "uploading" if (waited or 0) >= 4 else "queued",
+                "segment": rid,
+                "device": target.key,
+                "waited_sec": waited,
+                "error": error,
+            }
+        elif known:
+            result = {"state": "idle", "segment": rid, "device": target.key}
+        else:
+            result = {"state": "missing", "segment": rid, "device": target.key}
+    return result
+
+
+@router.get("/api/cctv/recordings/frame")
+def cctv_recordings_frame(
+    request: Request,
+    segment: str = Query(default=""),
+    offset: int = 0,
+    device: Optional[str] = None,
+):
+    """녹화 구간의 사진 한 장(offset = 구간 시작에서 지난 밀리초)."""
+    require_viewer(request)
+    rid = valid_recording_id(segment)
+    if not rid:
+        raise HTTPException(status_code=400, detail="구간 이름이 올바르지 않습니다.")
+    with _state.lock:
+        target = _state.pick(device)
+        cached = target.recording_cache.get(rid) if target is not None else None
+    if not cached:
+        raise HTTPException(status_code=404, detail="아직 올라오지 않은 구간입니다.")
+    frames = cached.get("frames") or []
+    if not frames:
+        raise HTTPException(status_code=404, detail="이 구간에 사진이 없습니다.")
+    if offset not in frames:
+        offset = min(frames, key=lambda value: abs(int(value) - int(offset)))
+    path = Path(cached["dir"]) / "frames" / ("f%08d.jpg" % int(offset))
+    return _media_response(request, path, "image/jpeg")
+
+
+@router.get("/api/cctv/recordings/audio")
+def cctv_recordings_audio(
+    request: Request,
+    segment: str = Query(default=""),
+    device: Optional[str] = None,
+):
+    """녹화 구간의 소리 파일(구간 전체)."""
+    require_viewer(request)
+    rid = valid_recording_id(segment)
+    if not rid:
+        raise HTTPException(status_code=400, detail="구간 이름이 올바르지 않습니다.")
+    with _state.lock:
+        target = _state.pick(device)
+        cached = target.recording_cache.get(rid) if target is not None else None
+    if not cached or not cached.get("audio"):
+        raise HTTPException(status_code=404, detail="이 구간에는 소리가 없습니다.")
+    name = cached.get("audio_name") or "audio.aac"
+    kind = cached.get("audio_type") or "audio/aac"
+    return _media_response(request, Path(cached["dir"]) / name, kind)
 
 
 # --- 카메라(폰) 쪽 -----------------------------------------------------------
@@ -881,6 +1240,7 @@ async def cctv_camera_heartbeat(
             "sdk",
             "engine",
             "fps_setting",
+            "recording",
         ):
             if field in body:
                 device.camera[field] = body[field]
@@ -899,6 +1259,13 @@ async def cctv_camera_heartbeat(
         wanted = _viewer_active(device)
         commands = device.commands
         device.commands = []
+        # 뷰어가 고른 녹화 구간이 있으면 폰에 알려 준다(폰이 zip 으로 올린다).
+        request_info = device.recording_request
+        if request_info and (_now() - float(request_info.get("at") or 0)) > RECORDING_REQUEST_TIMEOUT_SEC:
+            device.recording_request = None
+            device.recording_error = "제한 시간 안에 올리지 못했습니다."
+            request_info = None
+        index_wanted = (not device.recordings_at) or (_now() - device.recordings_at) > 60
         resolved_name = device.name
         resolved_key = device.key
     return {
@@ -908,6 +1275,8 @@ async def cctv_camera_heartbeat(
         "streaming_wanted": wanted,
         "commands": commands,
         "viewer_active": wanted,
+        "recording_request": request_info,
+        "recording_index_wanted": index_wanted,
         "heartbeat_sec": int(getattr(config, "CCTV_HEARTBEAT_SEC", 4) or 4),
         "fps_choices": list(FPS_CHOICES),
         "server_time": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1029,6 +1398,137 @@ def cctv_logs(request: Request, limit: int = LOG_MAX_LINES, device: Optional[str
         "device": wanted or None,
         "server_time": time.strftime("%Y-%m-%d %H:%M:%S"),
         "logs": logs,
+    }
+
+
+@router.post("/api/cctv/camera/recordings/index")
+async def cctv_camera_recordings_index(
+    request: Request,
+    x_cctv_token: Optional[str] = Header(default=None, alias="X-CCTV-Token"),
+    legacy_token: Optional[str] = Header(default=None, alias="CCTV_CAMERA_TOKEN"),
+    x_cctv_device_id: Optional[str] = Header(default=None, alias="X-CCTV-Device-Id"),
+    x_cctv_device_name: Optional[str] = Header(default=None, alias="X-CCTV-Device-Name"),
+):
+    """폰이 '지금 폰에 저장돼 있는 녹화 구간 목록'을 알려 준다(주기적으로)."""
+    require_camera(x_cctv_token, legacy_token)
+    try:
+        body = await request.json()
+    except ValueError:
+        body = {}
+    body = body if isinstance(body, dict) else {}
+    raw_items = body.get("recordings")
+    if not isinstance(raw_items, list):
+        raise HTTPException(status_code=400, detail="recordings 는 배열이어야 합니다.")
+    device_id, device_name = _body_device(body, x_cctv_device_id, x_cctv_device_name)
+    cleaned: list[dict] = []
+    for raw in raw_items[:RECORDING_MAX_ENTRIES]:
+        if not isinstance(raw, dict):
+            continue
+        rid = valid_recording_id(raw.get("id"))
+        if not rid:
+            continue
+        try:
+            cleaned.append(
+                {
+                    "id": rid,
+                    "started_at": int(raw.get("started_at") or 0),
+                    "duration_ms": int(raw.get("duration_ms") or 0),
+                    "frames": int(raw.get("frames") or 0),
+                    "has_audio": bool(raw.get("has_audio")),
+                    "bytes": int(raw.get("bytes") or 0),
+                }
+            )
+        except (TypeError, ValueError):
+            continue
+    cleaned.sort(key=lambda item: item["started_at"])
+    with _state.lock:
+        device = _state.ensure(_camera_device_key(device_id, device_name), device_id, device_name)
+        device.recordings = cleaned
+        device.recordings_at = _now()
+        try:
+            device.recordings_total = int(body.get("total_bytes") or sum(item["bytes"] for item in cleaned))
+        except (TypeError, ValueError):
+            device.recordings_total = sum(item["bytes"] for item in cleaned)
+        try:
+            device.recordings_capacity = int(body.get("capacity_bytes") or 0)
+        except (TypeError, ValueError):
+            device.recordings_capacity = 0
+        # 폰에서 이미 지워진 구간(순환 삭제)의 서버 사본도 같이 지운다.
+        alive = {item["id"] for item in cleaned}
+        for segment in [key for key in device.recording_cache if key not in alive]:
+            _drop_cached_recording(device, segment)
+        key = device.key
+    _prune_recording_cache()
+    return {"ok": True, "device": key, "count": len(cleaned)}
+
+
+@router.post("/api/cctv/camera/recordings/upload")
+async def cctv_camera_recordings_upload(
+    request: Request,
+    segment: str = Query(default=""),
+    x_cctv_token: Optional[str] = Header(default=None, alias="X-CCTV-Token"),
+    legacy_token: Optional[str] = Header(default=None, alias="CCTV_CAMERA_TOKEN"),
+    x_cctv_device_id: Optional[str] = Header(default=None, alias="X-CCTV-Device-Id"),
+    x_cctv_device_name: Optional[str] = Header(default=None, alias="X-CCTV-Device-Name"),
+):
+    """뷰어가 요청한 구간 하나를 폰이 zip 으로 올린다(raw application/zip)."""
+    require_camera(x_cctv_token, legacy_token)
+    rid = valid_recording_id(segment)
+    if not rid:
+        raise HTTPException(status_code=400, detail="구간 이름이 올바르지 않습니다.")
+    data = await request.body()
+    if not data:
+        raise HTTPException(status_code=400, detail="빈 녹화 파일입니다.")
+    if len(data) > RECORDING_MAX_ZIP_BYTES:
+        raise HTTPException(status_code=413, detail="녹화 파일이 너무 큽니다.")
+    if not data.startswith(b"PK"):
+        raise HTTPException(status_code=400, detail="zip 파일이 아닙니다.")
+    device_id = x_cctv_device_id or ""
+    device_name = x_cctv_device_name or ""
+    with _state.lock:
+        device = _state.ensure(_camera_device_key(device_id, device_name), device_id, device_name)
+        device.camera_seen = _now()
+        key = device.key
+    base = _recording_root() / key
+    base.mkdir(parents=True, exist_ok=True)
+    target = base / rid
+    shutil.rmtree(target, ignore_errors=True)
+    tmp_zip = base / (rid + ".upload.zip")
+    try:
+        tmp_zip.write_bytes(data)
+        info = _extract_recording(tmp_zip, target)
+    finally:
+        try:
+            tmp_zip.unlink()
+        except OSError:
+            pass
+    with _state.lock:
+        device = _state.devices.get(key) or device
+        _drop_cached_recording(device, rid)
+        device.recording_cache[rid] = {
+            "dir": target,
+            "frames": info["frames"],
+            "audio": info["audio"],
+            "audio_name": info.get("audio_name") or "audio.aac",
+            "audio_type": info.get("audio_type") or "audio/aac",
+            "started_at": info["started_at"],
+            "duration_ms": info["duration_ms"],
+            "bytes": info["bytes"],
+            "at": _now(),
+        }
+        pending = device.recording_request or {}
+        if pending.get("segment") == rid:
+            device.recording_request = None
+        device.recording_error = ""
+    _prune_recording_cache()
+    logger.info("CCTV 녹화 도착: %s / %s (사진 %s장, 소리 %s)", key, rid, len(info["frames"]), info["audio"])
+    return {
+        "ok": True,
+        "device": key,
+        "segment": rid,
+        "frames": len(info["frames"]),
+        "audio": info["audio"],
+        "bytes": info["bytes"],
     }
 
 

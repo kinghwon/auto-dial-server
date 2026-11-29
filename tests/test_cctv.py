@@ -770,3 +770,283 @@ def test_legacy_name_slot_is_merged_when_device_id_appears(client):
     assert data["devices"][0]["device"] == "8f1c-uuid"
     assert data["devices"][0]["battery"] == 91
     assert _heartbeat(client, "8f1c-uuid", "LENOVO TB371FC").json()["commands"] == []
+
+
+# ---------------------------------------------------------------------------
+# 폰에 저장된 녹화(구간) — 목록·요청·업로드·재생
+# ---------------------------------------------------------------------------
+def _zip_of_recording(frames, audio=b"", started_at=1764402600000, duration_ms=60000) -> bytes:
+    """폰이 만드는 zip 과 같은 모양(프레임 f<offset>.jpg + audio.aac + meta.json)."""
+    import io
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as archive:
+        for offset in frames:
+            archive.writestr("frames/f%08d.jpg" % offset, JPEG + bytes([offset % 256]))
+        if audio:
+            archive.writestr("audio.aac", audio)
+        archive.writestr(
+            "meta.json",
+            json.dumps({"started_at": started_at, "duration_ms": duration_ms, "frames": len(frames)}),
+        )
+    return buffer.getvalue()
+
+
+def _send_index(client, recordings, device_id="rec-dev", device_name="거실 폰", **extra):
+    body = {
+        "device_id": device_id,
+        "device_name": device_name,
+        "recordings": recordings,
+        "total_bytes": sum(int(item.get("bytes") or 0) for item in recordings),
+        "capacity_bytes": 1024 * 1024 * 1024,
+    }
+    body.update(extra)
+    return client.post("/api/cctv/camera/recordings/index", json=body, headers=_camera_headers())
+
+
+def _entry(segment, started_at=1764402600000, frames=3, audio=True, size=3000):
+    return {
+        "id": segment,
+        "started_at": started_at,
+        "duration_ms": 60000,
+        "frames": frames,
+        "has_audio": audio,
+        "bytes": size,
+    }
+
+
+def test_recording_index_is_listed_for_the_viewer(client):
+    _password_from_config()
+    response = _send_index(client, [_entry("seg-1", 1764402600000), _entry("seg-2", 1764402660000)])
+    assert response.status_code == 200, response.text
+    assert response.json()["count"] == 2
+
+    _login(client)
+    data = client.get("/api/cctv/recordings?device=rec-dev").json()
+    assert data["count"] == 2
+    assert [item["id"] for item in data["recordings"]] == ["seg-1", "seg-2"]
+    assert data["recordings"][0]["has_audio"] is True
+    assert data["recordings"][0]["cached"] is False
+    assert data["total_bytes"] == 6000
+    assert data["capacity_bytes"] == 1024 * 1024 * 1024
+
+
+def test_recording_index_ignores_unsafe_names(client):
+    cctv.load_config()
+    response = _send_index(client, [_entry("../etc/passwd"), _entry("seg-good"), {"id": ""}])
+    assert response.status_code == 200
+    assert response.json()["count"] == 1
+
+
+def test_recording_request_is_delivered_on_next_heartbeat(client):
+    _password_from_config()
+    _send_index(client, [_entry("seg-1")])
+    _login(client)
+
+    queued = client.post("/api/cctv/recordings/request", json={"segment": "seg-1", "device": "rec-dev"})
+    assert queued.status_code == 200
+    assert queued.json()["state"] == "queued"
+
+    heartbeat = _heartbeat(client, "rec-dev", "거실 폰").json()
+    assert heartbeat["recording_request"]["segment"] == "seg-1"
+
+    # 폰이 시간 안에 올리지 못하면 요청을 버리고 오류를 남긴다
+    cctv._state.devices["rec-dev"].recording_request["at"] -= 600
+    assert _heartbeat(client, "rec-dev", "거실 폰").json()["recording_request"] is None
+    status = client.get("/api/cctv/recordings/status?device=rec-dev&segment=seg-1").json()
+    assert status["state"] == "idle"
+
+
+def test_recording_request_rejects_unknown_segment(client):
+    _password_from_config()
+    _send_index(client, [_entry("seg-1")])
+    _login(client)
+    response = client.post("/api/cctv/recordings/request", json={"segment": "seg-unknown", "device": "rec-dev"})
+    assert response.status_code == 404
+
+
+def test_recording_upload_serves_frames_and_audio(client):
+    _password_from_config()
+    _send_index(client, [_entry("seg-1", frames=3)])
+    _login(client)
+    client.post("/api/cctv/recordings/request", json={"segment": "seg-1", "device": "rec-dev"})
+
+    payload = _zip_of_recording([0, 333, 666], audio=b"AUDIOSTREAM")
+    upload = client.post(
+        "/api/cctv/camera/recordings/upload?segment=seg-1",
+        content=payload,
+        headers={**_camera_headers(), "X-CCTV-Device-Id": "rec-dev", "Content-Type": "application/zip"},
+    )
+    assert upload.status_code == 200, upload.text
+    assert upload.json()["frames"] == 3
+    assert upload.json()["audio"] is True
+
+    # 업로드가 끝나면 대기 요청은 사라진다
+    assert _heartbeat(client, "rec-dev", "거실 폰").json()["recording_request"] is None
+
+    status = client.get("/api/cctv/recordings/status?device=rec-dev&segment=seg-1").json()
+    assert status["state"] == "ready"
+    assert status["frames"] == [0, 333, 666]
+    assert status["audio"] is True
+    assert status["started_at"] == 1764402600000
+
+    frame = client.get("/api/cctv/recordings/frame?device=rec-dev&segment=seg-1&offset=333")
+    assert frame.status_code == 200
+    assert frame.headers["content-type"] == "image/jpeg"
+    assert frame.content.startswith(b"\xff\xd8")
+
+    # 살짝 어긋난 offset 은 가까운 프레임으로 맞춰 준다
+    nearby = client.get("/api/cctv/recordings/frame?device=rec-dev&segment=seg-1&offset=340")
+    assert nearby.status_code == 200
+    assert nearby.content == frame.content
+
+    audio = client.get("/api/cctv/recordings/audio?device=rec-dev&segment=seg-1")
+    assert audio.status_code == 200
+    assert audio.content == b"AUDIOSTREAM"
+    assert audio.headers["content-type"] == "audio/aac"
+
+    # 소리 되감기(Range)도 받아 준다
+    part = client.get(
+        "/api/cctv/recordings/audio?device=rec-dev&segment=seg-1",
+        headers={"Range": "bytes=2-5"},
+    )
+    assert part.status_code == 206
+    assert part.content == b"DIOS"
+
+
+def test_recording_without_audio_is_reported(client):
+    _password_from_config()
+    _send_index(client, [_entry("seg-2", audio=False)])
+    _login(client)
+    client.post("/api/cctv/recordings/request", json={"segment": "seg-2", "device": "rec-dev"})
+    client.post(
+        "/api/cctv/camera/recordings/upload?segment=seg-2",
+        content=_zip_of_recording([10, 20], audio=b""),
+        headers={**_camera_headers(), "X-CCTV-Device-Id": "rec-dev"},
+    )
+    status = client.get("/api/cctv/recordings/status?device=rec-dev&segment=seg-2").json()
+    assert status["state"] == "ready"
+    assert status["audio"] is False
+    assert client.get("/api/cctv/recordings/audio?device=rec-dev&segment=seg-2").status_code == 404
+
+
+def test_recording_endpoints_need_login_and_token(client):
+    _password_from_config()
+    _send_index(client, [_entry("seg-1")])
+    # 로그인하지 않은 뷰어는 목록·상태·사진·소리를 볼 수 없다
+    assert client.get("/api/cctv/recordings").status_code == 401
+    assert client.get("/api/cctv/recordings/status?segment=seg-1").status_code == 401
+    assert client.get("/api/cctv/recordings/frame?segment=seg-1&offset=0").status_code == 401
+    assert client.get("/api/cctv/recordings/audio?segment=seg-1").status_code == 401
+    assert client.post("/api/cctv/recordings/request", json={"segment": "seg-1"}).status_code == 401
+    # 카메라 토큰이 없으면 목록·업로드를 받지 않는다
+    assert client.post("/api/cctv/camera/recordings/index", json={"recordings": []}).status_code == 401
+    assert client.post("/api/cctv/camera/recordings/upload?segment=seg-1", content=b"PK").status_code == 401
+
+
+def test_recording_upload_validates_segment_name_and_zip(client):
+    cctv.load_config()
+    bad = client.post(
+        "/api/cctv/camera/recordings/upload?segment=..%2Fescape",
+        content=_zip_of_recording([0]),
+        headers={**_camera_headers(), "X-CCTV-Device-Id": "rec-dev"},
+    )
+    assert bad.status_code == 400
+    not_zip = client.post(
+        "/api/cctv/camera/recordings/upload?segment=seg-x",
+        content=b"not a zip",
+        headers={**_camera_headers(), "X-CCTV-Device-Id": "rec-dev"},
+    )
+    assert not_zip.status_code == 400
+    empty = client.post(
+        "/api/cctv/camera/recordings/upload?segment=seg-x",
+        content=b"",
+        headers={**_camera_headers(), "X-CCTV-Device-Id": "rec-dev"},
+    )
+    assert empty.status_code == 400
+
+
+def test_recording_cache_prunes_oldest_when_over_limit(client, monkeypatch):
+    monkeypatch.setattr(config, "CCTV_RECORDING_CACHE_MB", 1)
+    _password_from_config()
+    _send_index(client, [_entry("seg-1"), _entry("seg-2"), _entry("seg-3")])
+    _login(client)
+    for segment in ("seg-1", "seg-2", "seg-3"):
+        client.post("/api/cctv/recordings/request", json={"segment": segment, "device": "rec-dev"})
+        # 구간마다 0.6MB 씩 → 1MB 상한을 넘으므로 오래된 것부터 지워진다
+        blob = _zip_of_recording([0, 100], audio=b"x" * (600 * 1024))
+        client.post(
+            "/api/cctv/camera/recordings/upload?segment=" + segment,
+            content=blob,
+            headers={**_camera_headers(), "X-CCTV-Device-Id": "rec-dev"},
+        )
+    states = {
+        segment: client.get("/api/cctv/recordings/status?device=rec-dev&segment=" + segment).json()["state"]
+        for segment in ("seg-1", "seg-2", "seg-3")
+    }
+    assert states["seg-3"] == "ready"      # 가장 최근 것은 남는다
+    assert states["seg-1"] != "ready"      # 상한을 넘으면 오래된 것부터 지운다
+    assert states["seg-2"] != "ready"
+
+
+def test_index_drops_server_copy_of_segment_deleted_on_phone(client):
+    _password_from_config()
+    _send_index(client, [_entry("seg-1"), _entry("seg-2")])
+    _login(client)
+    client.post("/api/cctv/recordings/request", json={"segment": "seg-1", "device": "rec-dev"})
+    client.post(
+        "/api/cctv/camera/recordings/upload?segment=seg-1",
+        content=_zip_of_recording([0]),
+        headers={**_camera_headers(), "X-CCTV-Device-Id": "rec-dev"},
+    )
+    assert client.get("/api/cctv/recordings/status?device=rec-dev&segment=seg-1").json()["state"] == "ready"
+
+    # 폰이 순환 삭제로 seg-1 을 지웠다면 서버 사본도 사라진다
+    _send_index(client, [_entry("seg-2")])
+    assert client.get("/api/cctv/recordings/status?device=rec-dev&segment=seg-1").json()["state"] == "missing"
+
+
+def test_status_reports_recording_state(client):
+    _password_from_config()
+    _login(client)
+    _send_index(client, [_entry("seg-1")])
+    _heartbeat(client, "rec-dev", "거실 폰", recording=True)
+    status = client.get("/api/cctv/status?device=rec-dev").json()
+    assert status["recording"] is True
+    assert status["recorded_segments"] == 1
+    assert status["recorded_bytes"] == 3000
+    assert status["storage_limit_bytes"] == 1024 * 1024 * 1024
+
+
+def test_viewer_page_has_recording_card(client):
+    _password_from_config()
+    _login(client)
+    page = client.get("/cctv").text
+    assert "녹화 보기" in page
+    assert "/api/cctv/recordings" in page
+    assert "recFrame" in page
+    assert "recSeek" in page
+
+
+def test_recording_audio_m4a_is_served_as_mp4(client):
+    _password_from_config()
+    _send_index(client, [_entry("seg-m4a")])
+    _login(client)
+    import io
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("frames/f00000000.jpg", JPEG)
+        archive.writestr("audio.m4a", b"\x00\x00\x00\x18ftypM4A ")
+        archive.writestr("meta.json", json.dumps({"started_at": 1, "duration_ms": 5000}))
+    client.post(
+        "/api/cctv/camera/recordings/upload?segment=seg-m4a",
+        content=buffer.getvalue(),
+        headers={**_camera_headers(), "X-CCTV-Device-Id": "rec-dev"},
+    )
+    audio = client.get("/api/cctv/recordings/audio?device=rec-dev&segment=seg-m4a")
+    assert audio.status_code == 200
+    assert audio.headers["content-type"] == "audio/mp4"
+    assert audio.content.startswith(b"\x00\x00\x00\x18ftyp")
