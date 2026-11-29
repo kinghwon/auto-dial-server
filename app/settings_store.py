@@ -55,7 +55,12 @@ MAX_SETTINGS_BYTES = 128 * 1024
 _lock = threading.Lock()
 
 
-def _root() -> Path:
+def _root(app_id: str) -> Path:
+    """앱별 설정 백업 루트 — 앱마다 자기 폴더를 쓴다(기존 데이터와 분리)."""
+    if app_id == "coupon":
+        return Path(
+            getattr(config, "COUPON_SETTINGS_BACKUP_DIR", Path(config.DATA_DIR) / "coupon_settings_backups")
+        )
     return Path(getattr(config, "CCTV_SETTINGS_BACKUP_DIR", Path(config.DATA_DIR) / "cctv_settings_backups"))
 
 
@@ -68,7 +73,7 @@ def _max_backups() -> int:
 
 def settings_dir(app_id: str) -> Path:
     """한 앱의 설정 백업 폴더(백업 파일이 하나씩 들어 있다)."""
-    return _root() / app_id
+    return _root(app_id) / app_id
 
 
 def backup_file(app_id: str, backup_id: str) -> Path:

@@ -66,6 +66,9 @@ CCTV_RECORDING_CACHE_MB = int(os.getenv("CCTV_RECORDING_CACHE_MB", "2048"))
 CCTV_SETTINGS_BACKUP_DIR = Path(os.getenv("CCTV_SETTINGS_BACKUP_DIR") or (DATA_DIR / "cctv_settings_backups"))
 # 앱 하나에 저장할 수 있는 설정 백업 개수 상한
 MAX_SETTINGS_BACKUPS = int(os.getenv("MAX_SETTINGS_BACKUPS", "100"))
+# '쿠폰 관리' 앱 설정 백업 보관 폴더 (전 앱 공통 표준 7번).
+# 자동 발신 DB·매크로 백업·CCTV 녹화·CCTV 설정 백업과 완전히 분리한다.
+COUPON_SETTINGS_BACKUP_DIR = Path(os.getenv("COUPON_SETTINGS_BACKUP_DIR") or (DATA_DIR / "coupon_settings_backups"))
 
 TZ_NAME = os.getenv("APP_TZ", "Asia/Seoul")
 TZ = ZoneInfo(TZ_NAME)

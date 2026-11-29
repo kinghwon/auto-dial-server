@@ -29,7 +29,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import apps_page, cctv, config, db, macro_store, scheduler
+from . import apps_page, cctv, config, db, macro_store, scheduler, settings_store
 from .db import json_list
 from .models import (
     ArchiveRestore,
@@ -2833,14 +2833,16 @@ APP_DISPLAY_NAMES = {
     "auto-dialer": "자동 발신",
     "auto-touch": "자동 터치",
     "cctv": "초경량 CCTV",
+    "coupon": "쿠폰 관리",
 }
 APP_DESCRIPTIONS = {
     "auto-dialer": "서버가 예약한 전화·문자를 이 폰에서 자동으로 실행합니다.",
     "auto-touch": "화면 터치를 기록해 반복 실행하는 매크로 앱입니다.",
     "cctv": "안드로이드 4.4 폰을 CCTV 카메라로 만들어 서버를 통해 밖에서 봅니다.",
+    "coupon": "기프티콘·상품권 사진을 등록해 유효기간을 관리하고, 7일 전부터 만료를 알려 줍니다.",
 }
 # 목록에서 먼저 보여 줄 순서(그 밖의 앱은 app_id 알파벳순으로 뒤에 붙는다)
-APP_LIST_ORDER = ("auto-dialer", "auto-touch", "cctv")
+APP_LIST_ORDER = ("auto-dialer", "auto-touch", "cctv", "coupon")
 
 
 def _app_apk_available(folder: Path, meta: dict) -> bool:
@@ -3102,6 +3104,76 @@ def app_macros_delete(app_id: str, backup_id: str):
         raise HTTPException(status_code=404, detail="저장된 백업이 없습니다.")
     logger.info("매크로 백업 삭제: %s %s", cleaned, backup_id)
     return {"ok": True, "app_id": cleaned, "deleted": backup_id.strip()}
+
+
+# --------------------------------------------------------------------------
+# '쿠폰 관리' 앱 설정 백업 (전 앱 공통 표준 7번)
+#
+# · 보관: /data/coupon_settings_backups/coupon/<id>.json — 백업 하나에 파일 하나.
+#   같은 이름으로 저장해도 덮어쓰지 않는다(모든 저장 이력 보존).
+#   자동 발신 DB·매크로 백업·CCTV 녹화/설정과 완전히 분리된 폴더다.
+# · 폰 앱이 키 없이 저장·조회·삭제하므로 공개한다(설정 값에 비밀 번호·토큰은 없다).
+# --------------------------------------------------------------------------
+COUPON_SETTINGS_APP_ID = "coupon"
+
+
+@apps.get("/coupon/settings-backups")
+def coupon_settings_list():
+    """서버에 저장된 쿠폰 관리 설정 백업 목록(최신 저장 순, 설정 본문 제외)."""
+    backups = settings_store.list_backups(COUPON_SETTINGS_APP_ID)
+    return {
+        "ok": True,
+        "app_id": COUPON_SETTINGS_APP_ID,
+        "count": len(backups),
+        "max": int(getattr(config, "MAX_SETTINGS_BACKUPS", 100) or 100),
+        "backups": backups,
+    }
+
+
+@apps.post("/coupon/settings-backups")
+async def coupon_settings_save(request: Request):
+    """지금 앱 설정을 서버에 백업한다(같은 이름이어도 새 파일로 따로 저장)."""
+    try:
+        body = await request.json()
+    except ValueError:
+        body = {}
+    body = body if isinstance(body, dict) else {}
+    settings = body.get("settings")
+    if not isinstance(settings, dict):
+        raise HTTPException(status_code=400, detail="settings 는 JSON 객체여야 합니다.")
+    try:
+        meta, created = settings_store.save_backup(
+            COUPON_SETTINGS_APP_ID,
+            str(body.get("name") or ""),
+            str(body.get("device_name") or ""),
+            settings,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except OSError as exc:
+        logger.error("쿠폰 관리 설정 백업 저장 실패: %s", exc)
+        raise HTTPException(status_code=500, detail="설정 백업을 저장하지 못했습니다.")
+    logger.info("쿠폰 관리 설정 백업 저장: '%s' %s개 항목", meta["name"], meta["keys"])
+    return {"ok": True, "app_id": COUPON_SETTINGS_APP_ID, "created": created, "backup": meta}
+
+
+@apps.get("/coupon/settings-backups/{backup_id}")
+def coupon_settings_detail(backup_id: str):
+    """백업 하나의 전체 설정 값(불러오기)."""
+    backup = settings_store.get_backup(COUPON_SETTINGS_APP_ID, (backup_id or "").strip())
+    if backup is None:
+        raise HTTPException(status_code=404, detail="저장된 설정 백업이 없습니다.")
+    return {"ok": True, "app_id": COUPON_SETTINGS_APP_ID, "backup": backup}
+
+
+@apps.delete("/coupon/settings-backups/{backup_id}")
+def coupon_settings_delete(backup_id: str):
+    """설정 백업 삭제."""
+    cleaned = (backup_id or "").strip()
+    if not settings_store.delete_backup(COUPON_SETTINGS_APP_ID, cleaned):
+        raise HTTPException(status_code=404, detail="저장된 설정 백업이 없습니다.")
+    logger.info("쿠폰 관리 설정 백업 삭제: %s", cleaned)
+    return {"ok": True, "app_id": COUPON_SETTINGS_APP_ID, "deleted": cleaned}
 
 
 app.include_router(cctv.router)
