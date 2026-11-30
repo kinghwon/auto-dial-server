@@ -32,7 +32,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import apps_page, cctv, config, db, github_release, macro_store, scheduler, settings_store, sync
+from . import apps_page, cctv, config, db, github_release, gmail_otp, macro_store, scheduler, settings_store, sync
 from .db import json_list
 from .models import (
     ArchiveRestore,
@@ -72,12 +72,15 @@ async def lifespan(app: FastAPI):
     db.init_db()
     if config.SCHEDULER_ENABLED:
         scheduler.start_scheduler()
+    # Gmail 인증번호 메일 감시(주 서버에서만). 백그라운드 스레드라 기동을 막지 않는다.
+    gmail_otp.start_monitor()
     # 예비 서버(Render)라면 주 서버 데이터를 먼저 받아 온 뒤 요청을 받는다.
     # (주 서버는 SYNC_SOURCE_URL 이 비어 있어 아무 일도 하지 않는다.)
     sync_task = await sync.startup_sync()
     try:
         yield
     finally:
+        gmail_otp.stop_monitor()
         scheduler.stop_scheduler()
         await sync.stop_sync(sync_task)
 
@@ -2659,6 +2662,18 @@ def save_telegram_settings(payload: TelegramSettings, conn: sqlite3.Connection =
         db.set_setting(conn, "sms_forward_enabled", "1" if payload.sms_forward_enabled else "0")
     db.log(conn, "텔레그램 설정 저장")
     return get_settings(conn)
+
+
+@api.get("/gmail-otp/status")
+def gmail_otp_status():
+    """Gmail 인증번호 감시 상태(비밀번호는 담지 않는다)."""
+    return gmail_otp.status()
+
+
+@api.post("/gmail-otp/check")
+def gmail_otp_check():
+    """지금 한 번 확인한다(15~20초 주기를 기다리지 않고 점검할 때)."""
+    return gmail_otp.check_now()
 
 
 @api.post("/telegram/test")

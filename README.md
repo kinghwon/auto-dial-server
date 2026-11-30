@@ -28,7 +28,7 @@ cd projects/auto-dial-server-repo
 테스트:
 
 ```bash
-.venv/bin/python -m pytest        # 347개
+.venv/bin/python -m pytest        # 389개
 ```
 
 ## 3. 예비 서버(Render) 이중화 구조
@@ -135,3 +135,48 @@ curl -s https://168.110.24.43.sslip.io/api/health
 | `APK_GITHUB_BASE_URL` | `…/releases/download/apps-latest` | 예비 서버가 넘길 GitHub Release 자산 주소 앞부분 |
 | `GITHUB_APPS_TOKEN` | (빈 값) | 있으면 APK 업로드 때 GitHub Release 도 자동 갱신 |
 | `SYNC_*` | 위 3-4 표 | 예비 서버 동기화 |
+| `GMAIL_OTP_APP_PASSWORD` | (없음) | Gmail 앱 비밀번호. **저장소·API 에 두지 않는다** — 서버 전용 환경변수나 `/data/gmail_otp_config.json`(600)에만 |
+| `GMAIL_OTP_USERNAME` | `gmail_otp_config.json` 값 | 감시할 Gmail 주소 |
+| `GMAIL_OTP_INTERVAL_SEC` | `18` | 확인 주기(초) |
+| `GMAIL_OTP_ENABLED` | `1` | 감시 on/off |
+| `GMAIL_OTP_MAX_AGE_MIN` | `30` | 이보다 오래된 메일은 보내지 않고 UID 만 진행 |
+
+## 6. Gmail 인증번호(OTP) → 텔레그램
+
+`app/gmail_otp.py` 가 Gmail IMAP 을 15~20초(기본 18초) 간격으로 확인해, 인증번호 메일이 오면
+보낸 곳·인증번호·제목만 짧게 기존 텔레그램 봇(`/api/settings` 의 봇 토큰·`chat_id`)으로 보냅니다.
+
+```
+🔐 [이메일 인증번호]
+보낸 곳: 네이버
+인증번호: 123456
+제목: 네이버 인증번호 안내
+수신: 2026-11-30 23:20:11
+```
+
+· **주 서버(오라클)에서만 폴링**합니다. 예비 서버(Render)는 `SCHEDULER_ENABLED=0`/`SERVER_ROLE=fallback` 이라
+  같은 메일을 두 번 보내지 않습니다.
+· 최초 실행에는 INBOX 의 최신 UID 를 기준점으로 저장만 하고 과거 메일은 보내지 않습니다.
+  처리한 UID 는 `/data/gmail_otp_state.json` 에 남겨 재시작해도 중복 발송하지 않습니다(UIDVALIDITY 변경 시 기준점 재설정).
+· 메일은 `BODY.PEEK[]` 로 읽어 '읽음'으로 바꾸지 않고, 512KB 넘는 메일은 헤더만 확인합니다(1GB RAM 보호).
+· 판별은 한국어·영어 인증 키워드 + 4~8자리 코드(예: `G-123456`)이며, 날짜·금액·전화번호·운송장·영수증은 걸러 냅니다.
+
+설정(서버 로컬 파일, 권한 600 — 저장소에 올리지 않는다):
+
+```bash
+cat > /data/gmail_otp_config.json <<'JSON'
+{"username":"kinghwon@gmail.com","app_password":"앱비밀번호16자리",
+ "imap_host":"imap.gmail.com","imap_port":993,"mailbox":"INBOX",
+ "interval_sec":18,"enabled":true,"max_age_min":30}
+JSON
+chmod 600 /data/gmail_otp_config.json
+```
+
+점검:
+
+```bash
+curl -s https://168.110.24.43.sslip.io/api/gmail-otp/status   # 비밀번호는 나오지 않는다
+curl -s -X POST https://168.110.24.43.sslip.io/api/gmail-otp/check
+journalctl -u auto-dial-server -n 50 | grep -i otp
+```
+

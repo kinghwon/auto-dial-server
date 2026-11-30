@@ -124,6 +124,22 @@ GITHUB_APPS_TOKEN = (os.getenv("GITHUB_APPS_TOKEN") or "").strip()
 GITHUB_APPS_REPO = (os.getenv("GITHUB_APPS_REPO") or "kinghwon/auto-dial-server").strip()
 GITHUB_APPS_RELEASE_TAG = (os.getenv("GITHUB_APPS_RELEASE_TAG") or "apps-latest").strip()
 
+# ── Gmail 인증번호(OTP) 메일 감시 ─────────────────────────────────
+# 서버가 Gmail IMAP 을 주기적으로 확인해 인증번호 메일을 텔레그램으로 요약한다.
+# **앱 비밀번호는 저장소에 두지 않는다** — 서버 전용 환경변수(GMAIL_OTP_APP_PASSWORD)
+# 또는 <DATA_DIR>/gmail_otp_config.json(권한 600)에만 둔다.
+GMAIL_OTP_CONFIG_PATH = Path(os.getenv("GMAIL_OTP_CONFIG_PATH") or (DATA_DIR / "gmail_otp_config.json"))
+GMAIL_OTP_STATE_PATH = Path(os.getenv("GMAIL_OTP_STATE_PATH") or (DATA_DIR / "gmail_otp_state.json"))
+# 감시 사용 여부(테스트에서는 0 으로 끈다)
+GMAIL_OTP_ENABLED = (os.getenv("GMAIL_OTP_ENABLED", "1") or "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+# 확인 주기(초). 15~20초 권장.
+GMAIL_OTP_INTERVAL_SEC = int(os.getenv("GMAIL_OTP_INTERVAL_SEC", "18"))
+
 # ── 문자 첨부(media/) 동기화 ──────────────────────────────────────
 # 예비 서버에서도 문자 사진을 볼 수 있게 동기화 압축에 media/ 를 담는다.
 # 파일 하나·전체 상한을 두어 압축이 커지지 않게 한다(예비 서버는 디스크가 임시다).

@@ -5,3 +5,6 @@ __pycache__/
 *.db
 .env
 data/
+# Gmail 인증번호 감시 — 앱 비밀번호는 절대 커밋하지 않는다(서버 로컬 파일/환경변수만 쓴다)
+gmail_otp_config.json
+gmail_otp_state.json
