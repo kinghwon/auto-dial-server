@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -969,8 +970,47 @@ def test_recording_upload_validates_segment_name_and_zip(client):
     assert empty.status_code == 400
 
 
+def test_recording_cache_limit_is_100mb_on_fallback_role(monkeypatch):
+    """예비 서버(Render 512MB)는 CCTV 녹화 사본 상한이 기본 100MB 다(주 서버는 2GB)."""
+    monkeypatch.delenv("CCTV_CACHE_MAX_BYTES", raising=False)
+    monkeypatch.delenv("CCTV_RECORDING_CACHE_MB", raising=False)
+    monkeypatch.setenv("SERVER_ROLE", "fallback")
+    assert config._cctv_cache_max_bytes() == 100 * 1024 * 1024
+    monkeypatch.setenv("SERVER_ROLE", "primary")
+    assert config._cctv_cache_max_bytes() == 2048 * 1024 * 1024
+    monkeypatch.setenv("CCTV_CACHE_MAX_BYTES", str(50 * 1024 * 1024))
+    assert config._cctv_cache_max_bytes() == 50 * 1024 * 1024
+
+
+def test_recording_upload_rejects_body_over_limit_while_streaming(client, monkeypatch):
+    """본문을 통째로 메모리에 올리지 않고 받다가 상한을 넘으면 바로 413 으로 버린다."""
+    cctv.load_config()
+    monkeypatch.setenv("CCTV_UPLOAD_MAX_BYTES", "2000")
+    payload = _zip_of_recording([0, 100], audio=b"x" * 5000)
+    assert len(payload) > 2000
+    response = client.post(
+        "/api/cctv/camera/recordings/upload?segment=seg-big",
+        content=payload,
+        headers={**_camera_headers(), "X-CCTV-Device-Id": "rec-dev"},
+    )
+    assert response.status_code == 413
+    # 남은 조각 파일이 디스크에 남지 않는다
+    root = Path(config.CCTV_RECORDING_DIR)
+    assert not list(root.rglob("*.upload.zip")) if root.exists() else True
+
+
+def test_recordings_list_reports_cache_limit(client, monkeypatch):
+    monkeypatch.setattr(config, "CCTV_CACHE_MAX_BYTES", 77 * 1024 * 1024)
+    _password_from_config()
+    _send_index(client, [_entry("seg-1")])
+    _login(client)
+    body = client.get("/api/cctv/recordings").json()
+    assert body["cache_limit_bytes"] == 77 * 1024 * 1024
+    assert body["cache_used_bytes"] == 0
+
+
 def test_recording_cache_prunes_oldest_when_over_limit(client, monkeypatch):
-    monkeypatch.setattr(config, "CCTV_RECORDING_CACHE_MB", 1)
+    monkeypatch.setattr(config, "CCTV_CACHE_MAX_BYTES", 1024 * 1024)
     _password_from_config()
     _send_index(client, [_entry("seg-1"), _entry("seg-2"), _entry("seg-3")])
     _login(client)

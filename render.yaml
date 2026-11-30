@@ -21,6 +21,10 @@ services:
       # 이 서버가 '예비'임을 /api/sync/status 에 표시한다.
       - key: SERVER_ROLE
         value: fallback
+      # SERVER_ROLE=fallback 이면 코드 기본값으로 CCTV 녹화 사본 캐시가 100MB,
+      # 녹화 zip 업로드 상한이 80MB 로 내려간다(512MB 메모리·임시 디스크 보호).
+      #   CCTV_CACHE_MAX_BYTES / CCTV_UPLOAD_MAX_BYTES 로 직접 지정할 수도 있다.
+      # APK 는 이 서버에 두지 않고 GitHub Release(apps-latest)로 넘긴다(APK_GITHUB_BASE_URL 기본값).
       # ★ 중요: 예비 서버는 스케줄러를 끈다. 켜 두면 주 서버와 같은 전화·문자를 두 번 보낸다.
       - key: SCHEDULER_ENABLED
         value: "0"

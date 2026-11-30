@@ -19,8 +19,10 @@
 * ``cctv_config.json``       — CCTV 카메라 토큰·세션 키
 * ``cctv_settings_backups/`` · ``coupon_settings_backups/`` · ``macro_backups/`` — 앱 설정·매크로 백업
 * ``apks/{app_id}/latest.json`` — 앱 최신 버전 정보(APK 파일 자체는 용량이 커서 담지 않는다)
+* ``media/…``                — 문자 첨부(사진) 작은 파일 (파일 하나 MEDIA_SYNC_MAX_FILE_BYTES,
+  전체 MEDIA_SYNC_MAX_TOTAL_BYTES 상한)
 
-담지 않는 것: APK 본체(수백 MB), CCTV 녹화(cctv_recordings), 문자 첨부(media),
+담지 않는 것: APK 본체(수백 MB), CCTV 녹화(cctv_recordings), 큰 첨부 상한 초과분,
 로그·보관함 같은 휘발성 데이터.
 
 안전 장치
@@ -28,7 +30,9 @@
 * 내려받은 압축은 먼저 임시 폴더에서 검사한다(경로 탈출 금지, manifest 존재,
   DB sha256 일치, ``PRAGMA integrity_check`` 통과).
 * 기존 DB 는 지우지 않고 ``autodialer.db.pre-sync`` 로 한 벌 남긴 뒤 원자적으로 교체한다.
-* 설정·매크로 백업은 **더하기만 한다** — 예비 서버에 이미 있는 백업은 지우지 않는다.
+* 설정·매크로 백업·문자 첨부는 **더하기만 한다** — 예비 서버에 이미 있는 파일은 지우지 않는다.
+* DB 안의 첨부 절대경로가 다른 DATA_DIR(예: 주 서버와 예비 서버의 폴더가 다를 때)을
+  가리키면 이 서버의 DATA_DIR 로 고쳐 쓴다.
 * 키는 로그에 남기지 않는다.
 """
 from __future__ import annotations
@@ -63,6 +67,7 @@ SYNC_FORMAT = "auto-dial-sync"
 SYNC_VERSION = 1
 MANIFEST_NAME = "manifest.json"
 DATA_PREFIX = "data/"
+MEDIA_PREFIX = "media/"
 DB_NAME = "autodialer.db"
 DB_PRE_SYNC_NAME = "autodialer.db.pre-sync"
 STATE_NAME = "sync_state.json"
@@ -109,6 +114,10 @@ def _cctv_config_path() -> Path:
 
 def _apk_dir() -> Path:
     return Path(getattr(config, "APK_DIR", _data_dir() / "apks"))
+
+
+def _media_dir() -> Path:
+    return Path(getattr(config, "MEDIA_DIR", _data_dir() / "media"))
 
 
 # --------------------------------------------------------------------------
@@ -234,6 +243,71 @@ def _collect_files() -> list[tuple[Path, str]]:
     return items
 
 
+def _collect_media_files() -> tuple[list[tuple[Path, str]], dict]:
+    """문자 첨부(media/) 중 작은 파일만 (실제 경로, 압축 안 이름) 목록으로 모은다.
+
+    예비 서버(Render)에서도 수신 문자 사진을 볼 수 있어야 하므로 담지만,
+    압축·전송이 커지지 않게 파일 하나·전체 크기에 상한을 둔다.
+    """
+    max_file = max(0, int(getattr(config, "MEDIA_SYNC_MAX_FILE_BYTES", 20 * 1024 * 1024)))
+    max_total = max(0, int(getattr(config, "MEDIA_SYNC_MAX_TOTAL_BYTES", 40 * 1024 * 1024)))
+    info: dict = {
+        "included": 0,
+        "skipped": 0,
+        "bytes": 0,
+        "max_file_bytes": max_file,
+        "max_total_bytes": max_total,
+    }
+    items: list[tuple[Path, str]] = []
+    root = _media_dir()
+    if not root.is_dir():
+        return items, info
+    try:
+        paths = sorted(p for p in root.rglob("*") if p.is_file())
+    except OSError:
+        return items, info
+    for path in paths:
+        if path.name.endswith((".part", ".tmp")):
+            continue
+        try:
+            size = path.stat().st_size
+        except OSError:
+            info["skipped"] += 1
+            continue
+        if size <= 0 or (max_file and size > max_file) or (max_total and info["bytes"] + size > max_total):
+            info["skipped"] += 1
+            continue
+        try:
+            rel = path.relative_to(root).as_posix()
+        except ValueError:
+            info["skipped"] += 1
+            continue
+        items.append((path, f"{DATA_PREFIX}{MEDIA_PREFIX}{rel}"))
+        info["bytes"] += size
+        info["included"] += 1
+    return items, info
+
+
+def _media_stats() -> dict:
+    """지금 이 서버가 들고 있는 문자 첨부 수·크기(상태 보고용)."""
+    root = _media_dir()
+    files = 0
+    total = 0
+    if root.is_dir():
+        try:
+            for path in root.rglob("*"):
+                if not path.is_file():
+                    continue
+                try:
+                    total += path.stat().st_size
+                except OSError:
+                    continue
+                files += 1
+        except OSError:
+            pass
+    return {"dir": str(root), "files": files, "bytes": total}
+
+
 def build_archive() -> bytes:
     """지금 데이터를 tar.gz 한 덩어리로 만든다(주 서버의 export 가 쓴다)."""
     stamp = now_iso()
@@ -257,13 +331,22 @@ def build_archive() -> bytes:
             staged.append((path, arc_name))
             manifest_files.append({"name": arc_name, "size_bytes": size, "sha256": digest})
 
+        media_items, media_info = _collect_media_files()
+        for path, arc_name in media_items:
+            size = path.stat().st_size
+            digest = _sha256_file(path)
+            staged.append((path, arc_name))
+            manifest_files.append({"name": arc_name, "size_bytes": size, "sha256": digest})
+
         manifest = {
             "format": SYNC_FORMAT,
             "version": SYNC_VERSION,
             "created_at": stamp,
             "role": getattr(config, "SERVER_ROLE", "primary"),
+            "data_dir": str(_data_dir()),
             "db": db_info,
             "files": manifest_files,
+            "media": media_info,
             "counts": {
                 "files": len(manifest_files),
                 "devices": _count_rows("devices"),
@@ -423,6 +506,55 @@ def _merge_macro_backups(src_file: Path, dest_file: Path) -> int:
     return added
 
 
+def _rewrite_attachment_paths(db_path: Path, old_root: str, new_root: str) -> int:
+    """DB 안의 문자 첨부 절대경로를 이 서버의 DATA_DIR 기준으로 바꾼다.
+
+    주 서버와 예비 서버가 같은 DATA_DIR(/data)을 쓰면 바꿀 것이 없고,
+    다르면(예: 개발 PC) 첨부 사진을 찾을 수 없으므로 접두어만 치환한다.
+    """
+    old = (old_root or "").strip().rstrip("/")
+    new = (new_root or "").strip().rstrip("/")
+    if not old or not new or old == new:
+        return 0
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=10)
+    except sqlite3.Error:
+        return 0
+    changed = 0
+    try:
+        rows = conn.execute(
+            "SELECT id, attachment_paths FROM sms_inbox WHERE attachment_paths IS NOT NULL AND attachment_paths != ''"
+        ).fetchall()
+        for row in rows:
+            try:
+                items = json.loads(row[1] or "[]")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(items, list) or not items:
+                continue
+            touched = False
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                path = str(item.get("path") or "")
+                if path == old or path.startswith(old + "/"):
+                    item["path"] = new + path[len(old):]
+                    touched = True
+            if touched:
+                conn.execute(
+                    "UPDATE sms_inbox SET attachment_paths = ? WHERE id = ?",
+                    (json.dumps(items, ensure_ascii=False), row[0]),
+                )
+                changed += 1
+        if changed:
+            conn.commit()
+    except sqlite3.Error:
+        return 0
+    finally:
+        conn.close()
+    return changed
+
+
 def restore_archive(payload: bytes) -> dict:
     """받은 압축을 검사한 뒤 로컬 데이터에 반영한다(원자적 교체)."""
     if not payload:
@@ -441,6 +573,8 @@ def restore_archive(payload: bytes) -> dict:
             "source_role": str(manifest.get("role") or ""),
             "files": 0,
             "backups_added": 0,
+            "media_added": 0,
+            "attachment_paths_fixed": 0,
             "db_replaced": False,
         }
 
@@ -466,6 +600,12 @@ def restore_archive(payload: bytes) -> dict:
             os.replace(target.with_name(target.name + ".incoming"), target)
             summary["db_replaced"] = True
             summary["files"] += 1
+            # 받은 DB 안의 첨부 경로가 다른 DATA_DIR 을 가리키면 이 서버 기준으로 고친다.
+            source_data_dir = str(manifest.get("data_dir") or "")
+            if source_data_dir:
+                summary["attachment_paths_fixed"] = _rewrite_attachment_paths(
+                    target, source_data_dir, str(data_dir)
+                )
 
         # 2) CCTV 설정 파일 — 원자적 교체(이전 파일은 .pre-sync 로 남긴다)
         src_cctv = src_data / "cctv_config.json"
@@ -515,6 +655,15 @@ def restore_archive(payload: bytes) -> dict:
                 shutil.copyfile(src_latest, tmp)
                 tmp.replace(target)
                 summary["files"] += 1
+
+        # 5) 문자 첨부(media/) — 없는 파일만 더한다(예비 서버에서도 사진을 볼 수 있게)
+        src_media = src_data / MEDIA_PREFIX.strip("/")
+        if src_media.is_dir():
+            media_dir = _media_dir()
+            media_dir.mkdir(parents=True, exist_ok=True)
+            added = _copy_add_only(src_media, media_dir)
+            summary["media_added"] = added
+            summary["files"] += added
 
         return summary
     finally:
@@ -687,4 +836,5 @@ def sync_status():
         "schedules": _count_rows("schedules"),
         "sms_inbox": _count_rows("sms_inbox"),
     }
+    info["media"] = _media_stats()
     return info

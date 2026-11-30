@@ -54,14 +54,16 @@ Render 무료 인스턴스는 ① 15분 미사용 시 절전(첫 요청 50초~1�
 * `cctv_config.json` — CCTV 카메라 토큰·세션 키
 * `cctv_settings_backups/` · `coupon_settings_backups/` · `macro_backups/` — 앱 설정·매크로 백업
 * `apks/{app_id}/latest.json` — 앱 최신 버전 정보 (APK 본체는 용량이 커서 담지 않음)
+* `media/…` — **문자 첨부(사진)** 중 작은 파일 (파일 하나 20MB·전체 40MB 상한, `MEDIA_SYNC_MAX_*`) — 예비 서버에서도 받은 문자 사진을 볼 수 있음
 
-담지 않는 것: APK 본체(수백 MB), CCTV 녹화, 문자 첨부, 휘발성 로그.
+담지 않는 것: APK 본체(수백 MB, 아래 3-5 의 GitHub Release 가 담당), CCTV 녹화, 상한을 넘는 큰 첨부, 휘발성 로그.
 
 ### 3-3. 복원 안전장치
 
 * 압축을 **임시 폴더에서 먼저 검사** — 경로 탈출(`..`)·링크 거부, `manifest.json` 확인, DB `sha256` 일치, `PRAGMA integrity_check` 통과, 필수 표 존재.
 * 기존 DB 는 `autodialer.db.pre-sync` 로 한 벌 남기고 **원자적 교체**(임시 파일 → `os.replace`).
-* 설정·매크로 백업은 **더하기만 함** — 예비 서버에 이미 있는 백업은 지우지 않음(매크로는 이름 기준, 최신 `updated_at` 우선).
+* 설정·매크로 백업·문자 첨부는 **더하기만 함** — 예비 서버에 이미 있는 백업·사진은 지우지 않음(매크로는 이름 기준, 최신 `updated_at` 우선).
+* DB 안의 첨부 절대경로가 다른 `DATA_DIR` 을 가리키면 이 서버의 경로로 고친 뒤 넘김(`attachment_paths_fixed`).
 * 실패해도 서버는 뜨고, 기존 데이터로 동작하며 `/api/sync/status` 의 `last_error` 에 남음.
 
 ### 3-4. 예비 서버 환경변수 (Render 대시보드 → Environment)
@@ -77,15 +79,24 @@ Render 무료 인스턴스는 ① 15분 미사용 시 절전(첫 요청 50초~1�
 
 주 서버(오라클) 쪽에는 `SYNC_API_KEY` 만 있습니다: `/etc/auto-dial-server.env`(root 600) + systemd drop-in `/etc/systemd/system/auto-dial-server.service.d/sync.conf`(`EnvironmentFile=...`).
 
-### 3-5. 예비 서버에서의 APK 내려받기
+### 3-5. 예비 서버에서의 APK 내려받기 (GitHub Release + 주 서버)
 
-APK 본체는 동기화하지 않으므로, 예비 서버의 `/api/apps/{app}/download` 는 파일이 없으면 **주 서버로 307 리다이렉트**합니다.
-(주 서버가 죽어 있는 동안에는 APK 다운로드가 되지 않습니다 — 앱 실행·조회에는 영향 없음.)
+APK 본체는 동기화하지 않으므로, 예비 서버의 `/api/apps/{app}/download` 는 파일이 없으면 **GitHub Release 로 307 리다이렉트**합니다.
+릴리스: `https://github.com/kinghwon/auto-dial-server/releases/tag/apps-latest` (자산 이름은 `<앱ID>.apk` 로 고정, 목록은 `apps.json`).
+**주 서버가 죽어 있어도 APK 다운로드가 됩니다**(GitHub 가 내려 주므로). GitHub 도 없을 때만 주 서버(`SYNC_SOURCE_URL`)로 넘깁니다.
+
+* 95MB 를 넘는 APK(예: `video-downloader`, 102MB)는 `<앱ID>.apk.part1`, `.part2` 로 나눠 올리고, 서버가 **순서대로 이어 붙여 하나의 APK 로 흘려보냅니다**(메모리에 통째로 올리지 않음, `Content-Length`·`X-APK-SHA256` 동봉).
+* APK 를 새로 올릴 때 GitHub Release 도 갱신: `scripts/publish_apps_release.sh` (권장, `gh` 로그인만 있으면 됨)
+  또는 서버에 `GITHUB_APPS_TOKEN`(contents: write)을 두면 `/api/apps/<app>/upload` 뒤 자동 갱신.
+* 응답 헤더 `X-APK-Fallback: github` / `github-parts` / `primary` 로 어디서 왔는지 확인할 수 있습니다.
 
 ### 3-6. 무료 플랜 제약
 
 * 15분 미사용 시 절전 → **첫 요청이 50초~1분** 걸릴 수 있음(그 뒤로는 정상 속도).
 * 512MB RAM / 0.1 CPU, **영구 디스크 없음** → 재시작마다 `/data` 초기화(위 동기화로 복구).
+* 그래서 예비 서버는 **CCTV 녹화 사본 캐시 상한을 100MB**(`CCTV_CACHE_MAX_BYTES` 기본값, 주 서버는 2GB)로 두고,
+  녹화 zip 업로드도 **80MB 까지**(`CCTV_UPLOAD_MAX_BYTES`)로 제한하며, 본문을 메모리에 통째로 올리지 않고 디스크로 흘려 씁니다.
+  `/api/cctv/recordings` 응답의 `cache_limit_bytes`·`cache_used_bytes`, `/api/health` 의 `cctv_cache_max_bytes` 로 확인할 수 있습니다.
 * 월 750 인스턴스 시간 무료.
 * SSH·스케일링·one-off job 없음.
 
@@ -118,4 +129,9 @@ curl -s https://168.110.24.43.sslip.io/api/health
 | `SERVER_API_KEY` | (빈 값) | 대시보드/앱 공통 키. 비면 인증 없음 |
 | `PUBLIC_BASE_URL` | (요청 주소) | APK `download_url` 에 쓸 공개 주소 |
 | `SCHEDULER_ENABLED` | `1` | 스케줄러 on/off |
+| `CCTV_CACHE_MAX_BYTES` | 주 2GB · 예비 100MB | CCTV 녹화 사본 캐시 상한(바이트). `SERVER_ROLE=fallback` 이면 기본 100MB |
+| `CCTV_UPLOAD_MAX_BYTES` | 주 400MB · 예비 80MB | 폰이 올리는 녹화 zip 한 건 상한 |
+| `MEDIA_SYNC_MAX_FILE_BYTES` / `MEDIA_SYNC_MAX_TOTAL_BYTES` | 20MB / 40MB | 동기화에 담는 문자 첨부 상한 |
+| `APK_GITHUB_BASE_URL` | `…/releases/download/apps-latest` | 예비 서버가 넘길 GitHub Release 자산 주소 앞부분 |
+| `GITHUB_APPS_TOKEN` | (빈 값) | 있으면 APK 업로드 때 GitHub Release 도 자동 갱신 |
 | `SYNC_*` | 위 3-4 표 | 예비 서버 동기화 |

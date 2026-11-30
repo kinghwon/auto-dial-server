@@ -7,11 +7,14 @@ import json
 import logging
 import re
 import sqlite3
+import threading
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+import httpx
 from fastapi import (
     APIRouter,
     BackgroundTasks,
@@ -26,10 +29,10 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import apps_page, cctv, config, db, macro_store, scheduler, settings_store, sync
+from . import apps_page, cctv, config, db, github_release, macro_store, scheduler, settings_store, sync
 from .db import json_list
 from .models import (
     ArchiveRestore,
@@ -559,6 +562,9 @@ def public_health():
         "scheduler_running": scheduler.is_running(),
         "scheduler_interval_sec": config.SCHEDULER_INTERVAL_SEC,
         "api_key_required": bool(config.API_KEY),
+        # 예비 서버 화면·점검용: 역할과 CCTV 녹화 사본 캐시 상한(메모리·디스크 보호)
+        "server_role": config.SERVER_ROLE,
+        "cctv_cache_max_bytes": config.CCTV_CACHE_MAX_BYTES,
     }
 
 
@@ -2850,15 +2856,116 @@ APP_LIST_ORDER = ("auto-dialer", "auto-touch", "cctv", "coupon")
 
 
 def _fallback_apk_url(app_id: str) -> str:
-    """APK 파일이 이 서버에 없을 때 돌려 줄 주 서버 주소(예비 서버 전용).
+    """(예전 이름) APK 파일이 이 서버에 없을 때 돌려 줄 첫 번째 대체 주소."""
+    urls = _fallback_apk_urls(app_id)
+    return urls[0] if len(urls) == 1 else ""
 
-    APK 본체(수백 MB)는 동기화로 받아 오지 않으므로, 예비 서버에서는
-    주 서버가 살아 있는 동안 파일 내려받기를 주 서버로 넘긴다.
+
+# GitHub Release 의 apps.json(앱별 자산 이름·크기·sha256)을 잠시 기억해 둔다.
+_github_manifest_lock = threading.Lock()
+_github_manifest_state: dict = {"at": 0.0, "apps": {}}
+GITHUB_MANIFEST_TTL_SEC = 300.0
+
+
+def _github_manifest_apps(*, force: bool = False) -> dict:
+    """Release 의 apps.json 을 읽어 {app_id: 항목} 으로 돌려준다(5분 캐시, 실패는 빈 값)."""
+    url = (getattr(config, "APK_GITHUB_MANIFEST_URL", "") or "").strip()
+    if not url:
+        return {}
+    now_ts = time.monotonic()
+    with _github_manifest_lock:
+        cached_at = float(_github_manifest_state.get("at") or 0)
+        cached = _github_manifest_state.get("apps") or {}
+        if not force and cached_at and (now_ts - cached_at) < GITHUB_MANIFEST_TTL_SEC:
+            return dict(cached)
+    apps: dict = {}
+    try:
+        response = httpx.get(
+            url,
+            timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0),
+            follow_redirects=True,
+            headers={"User-Agent": "auto-dial-server-apk/1"},
+        )
+        if response.status_code == 200:
+            data = response.json()
+            for item in data.get("apps") or [] if isinstance(data, dict) else []:
+                if isinstance(item, dict) and item.get("app_id"):
+                    apps[str(item["app_id"])] = item
+        else:
+            logger.warning("GitHub APK 목록을 읽지 못했습니다: HTTP %s", response.status_code)
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("GitHub APK 목록을 읽지 못했습니다: %s", type(exc).__name__)
+        apps = {}
+    # 실패해도 잠시(5분) 기억해 둔다 — 요청마다 GitHub 에 물어보지 않도록.
+    with _github_manifest_lock:
+        _github_manifest_state["at"] = now_ts
+        _github_manifest_state["apps"] = dict(apps)
+    return dict(apps)
+
+
+def _github_apk_urls(app_id: str) -> list[str]:
+    """GitHub Release 에 올려 둔 이 앱의 자산 주소들(보통 1개, 큰 APK 는 조각 여러 개)."""
+    base = (getattr(config, "APK_GITHUB_BASE_URL", "") or "").strip().rstrip("/")
+    app_id = (app_id or "").strip()
+    if not base or not APK_ID_PATTERN.match(app_id):
+        return []
+    entry = _github_manifest_apps().get(app_id) or {}
+    names = [str(name).strip() for name in (entry.get("asset_names") or []) if str(name).strip()]
+    if not names:
+        single = str(entry.get("asset_name") or "").strip()
+        names = [single] if single else [f"{app_id}.apk"]
+    return [f"{base}/{name}" for name in names]
+
+
+def _fallback_apk_urls(app_id: str) -> list[str]:
+    """이 서버에 APK 파일이 없을 때 대신 내려줄 주소들.
+
+    1순위는 GitHub Release(주 서버가 죽어도 받을 수 있다), 2순위는 주 서버(SYNC_SOURCE_URL).
     """
+    urls = _github_apk_urls(app_id)
+    if urls:
+        return urls
     source = (getattr(config, "SYNC_SOURCE_URL", "") or "").strip().rstrip("/")
     if not source or not APK_ID_PATTERN.match((app_id or "").strip()):
-        return ""
-    return f"{source}/api/apps/{app_id.strip()}/download"
+        return []
+    return [f"{source}/api/apps/{app_id.strip()}/download"]
+
+
+def _apk_fallback_kind(url: str) -> str:
+    """대체 주소가 GitHub Release 자산인지 주 서버인지(응답 헤더 표시용)."""
+    base = (getattr(config, "APK_GITHUB_BASE_URL", "") or "").strip().rstrip("/")
+    return "github" if base and url.startswith(base + "/") else "primary"
+
+
+def _iter_url_parts(urls: list[str]):
+    """여러 조각(GitHub 자산)을 순서대로 이어 붙여 하나의 바이트 스트림으로 만들어 준다."""
+    timeout = httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
+    with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+        for url in urls:
+            with client.stream("GET", url, headers={"User-Agent": "auto-dial-server-apk/1"}) as response:
+                if response.status_code != 200:
+                    logger.warning("APK 조각을 받지 못했습니다: HTTP %s (%s)", response.status_code, url)
+                    return
+                for chunk in response.iter_bytes(256 * 1024):
+                    if chunk:
+                        yield chunk
+
+
+def _stream_apk_parts(app_id: str, urls: list[str], meta: dict) -> StreamingResponse:
+    """조각으로 나뉘어 있는 APK 를 원본 그대로 이어 붙여 내려준다(저장하지 않고 흘려보낸다)."""
+    version_name = str(meta.get("version_name") or "latest").strip() or "latest"
+    headers = {
+        "Content-Disposition": f'attachment; filename="{app_id}-{version_name}.apk"',
+        "Cache-Control": "no-store",
+        "X-APK-SHA256": str(meta.get("sha256") or ""),
+        "X-APK-Version-Code": str(meta.get("version_code") or ""),
+        "X-APK-Fallback": "github-parts",
+    }
+    size = int(meta.get("size_bytes") or 0)
+    if size > 0:
+        headers["Content-Length"] = str(size)
+    logger.info("APK 분할 자산 %s개를 이어 붙여 전송: %s", len(urls), app_id)
+    return StreamingResponse(_iter_url_parts(urls), media_type=APK_MEDIA_TYPE, headers=headers)
 
 
 def _app_apk_available(folder: Path, meta: dict, app_id: str = "") -> bool:
@@ -2871,8 +2978,8 @@ def _app_apk_available(folder: Path, meta: dict, app_id: str = "") -> bool:
             return True
     except OSError:
         pass
-    # 예비 서버: 파일은 없지만 주 서버가 내려 줄 수 있으면 '받을 수 있음'으로 본다.
-    return bool(_fallback_apk_url(app_id))
+    # 예비 서버: 파일은 없지만 GitHub Release(또는 주 서버)가 내려 줄 수 있으면 '받을 수 있음'으로 본다.
+    return bool(_fallback_apk_urls(app_id))
 
 
 def _app_sort_key(app_id: str) -> tuple:
@@ -2940,10 +3047,13 @@ def app_apk_download(app_id: str):
         raise HTTPException(status_code=404, detail="APK 파일 정보가 올바르지 않습니다.")
     path = _app_apk_dir(app_id) / file_name
     if not path.is_file():
-        # 예비 서버에는 APK 본체가 없다 — 주 서버가 살아 있으면 그쪽으로 넘긴다.
-        fallback = _fallback_apk_url(app_id)
-        if fallback:
-            return RedirectResponse(fallback, status_code=307)
+        # 이 서버에 APK 본체가 없다 — GitHub Release(주 서버가 죽어도 됨)로 넘기고,
+        # 큰 APK 를 조각으로 올려 두었으면 이어 붙여 그대로 흘려보낸다.
+        urls = _fallback_apk_urls(app_id)
+        if len(urls) == 1:
+            return RedirectResponse(urls[0], status_code=307, headers={"X-APK-Fallback": _apk_fallback_kind(urls[0])})
+        if urls:
+            return _stream_apk_parts(app_id.strip(), urls, meta)
         raise HTTPException(status_code=404, detail="APK 파일이 서버에 없습니다.")
     version_name = str(meta.get("version_name") or "latest").strip() or "latest"
     return FileResponse(
@@ -2962,6 +3072,7 @@ def app_apk_download(app_id: str):
 async def upload_app_apk(
     request: Request,
     app_id: str,
+    background: BackgroundTasks,
     file: UploadFile = File(...),
     version_code: int = Form(...),
     version_name: str = Form(...),
@@ -3050,6 +3161,9 @@ async def upload_app_apk(
         raise HTTPException(status_code=500, detail="버전 정보를 저장하지 못했습니다.")
 
     logger.info("APK 업로드: %s v%s (code %s, %s bytes)", app_id, version_name, version_code, size)
+    # GitHub Release(apps-latest)도 함께 갱신한다 — 토큰이 설정된 서버에서만, 실패해도 업로드는 성공.
+    if github_release.enabled():
+        background.add_task(github_release.publish_apk, app_id, dest, meta)
     return {"ok": True, "app": _app_apk_meta(app_id, meta, request)}
 
 

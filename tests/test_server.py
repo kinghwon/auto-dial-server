@@ -27,6 +27,10 @@ def isolate_db(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "MACRO_BACKUP_DIR", tmp_path / "macro_backups")
     monkeypatch.setattr(config, "SCHEDULER_ENABLED", False)
     monkeypatch.setattr(config, "API_KEY", "")
+    # GitHub Release 대체 배포는 기본으로 끈다(테스트가 실제 인터넷에 나가지 않도록).
+    monkeypatch.setattr(config, "APK_GITHUB_BASE_URL", "")
+    monkeypatch.setattr(config, "APK_GITHUB_MANIFEST_URL", "")
+    monkeypatch.setattr(config, "GITHUB_APPS_TOKEN", "")
     db.init_db()
     yield
 

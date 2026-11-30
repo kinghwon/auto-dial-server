@@ -14,7 +14,8 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app import config, db, sync
+from app import config, db, github_release, sync
+from app import main as main_module
 from app.main import app
 
 
@@ -37,6 +38,12 @@ def isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "SYNC_SOURCE_URL", "")
     monkeypatch.setattr(config, "SYNC_INTERVAL_SEC", 0)
     monkeypatch.setattr(config, "SERVER_ROLE", "primary")
+    # GitHub Release 대체 배포는 기본으로 끈다(테스트가 실제 인터넷에 나가지 않도록).
+    monkeypatch.setattr(config, "APK_GITHUB_BASE_URL", "")
+    monkeypatch.setattr(config, "APK_GITHUB_MANIFEST_URL", "")
+    monkeypatch.setattr(config, "GITHUB_APPS_TOKEN", "")
+    main_module._github_manifest_state["at"] = 0.0
+    main_module._github_manifest_state["apps"] = {}
     db.init_db()
     yield
 
@@ -275,30 +282,214 @@ def test_pull_needs_source_and_key(client, monkeypatch):
 
 
 # --------------------------------------------------------------------------
-# 6. 예비 서버의 APK 내려받기 → 주 서버로 넘김
+# 6. 예비 서버의 APK 내려받기 → GitHub Release(1순위) · 주 서버(2순위)
 # --------------------------------------------------------------------------
+def _write_apk_meta(app_id: str = "auto-touch", **extra) -> None:
+    folder = Path(config.APK_DIR) / app_id
+    folder.mkdir(parents=True, exist_ok=True)
+    meta = {"app_id": app_id, "version_name": "1.0.17", "version_code": 18, "file_name": f"{app_id}-1.0.17.apk"}
+    meta.update(extra)
+    (folder / "latest.json").write_text(json.dumps(meta), encoding="utf-8")
+
+
+def _use_github(monkeypatch, base: str = "https://github.com/o/r/releases/download/apps-latest") -> None:
+    monkeypatch.setattr(config, "APK_GITHUB_BASE_URL", base)
+    monkeypatch.setattr(config, "APK_GITHUB_MANIFEST_URL", base + "/apps.json")
+
+
 def test_apk_download_redirects_to_primary_nonlocal(client, monkeypatch):
     monkeypatch.setattr(config, "SYNC_SOURCE_URL", "https://primary.example")
-    apk = Path(config.APK_DIR) / "auto-touch"
-    apk.mkdir(parents=True, exist_ok=True)
-    (apk / "latest.json").write_text(
-        json.dumps({"version_name": "1.0.17", "file_name": "auto-touch-1.0.17.apk"}),
-        encoding="utf-8",
-    )
+    _write_apk_meta("auto-touch")
     response = client.get("/api/apps/auto-touch/download", follow_redirects=False)
     assert response.status_code == 307
     assert response.headers["location"] == "https://primary.example/api/apps/auto-touch/download"
+    assert response.headers["x-apk-fallback"] == "primary"
+
+
+def test_apk_download_redirects_to_github_release(client, monkeypatch):
+    """주 서버가 죽었어도 예비 서버는 GitHub Release 로 넘겨 APK 를 받게 한다."""
+    _use_github(monkeypatch)
+    monkeypatch.setattr(config, "SYNC_SOURCE_URL", "https://primary.example")
+    monkeypatch.setattr(
+        main_module,
+        "_github_manifest_apps",
+        lambda force=False: {"auto-touch": {"asset_names": ["auto-touch.apk"], "size_bytes": 5054701}},
+    )
+    _write_apk_meta("auto-touch")
+    response = client.get("/api/apps/auto-touch/download", follow_redirects=False)
+    assert response.status_code == 307
+    assert response.headers["location"] == "https://github.com/o/r/releases/download/apps-latest/auto-touch.apk"
+    assert response.headers["x-apk-fallback"] == "github"
+
+
+class _FakeStream:
+    def __init__(self, chunks, status: int = 200) -> None:
+        self._chunks = chunks
+        self.status_code = status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def iter_bytes(self, size: int = 65536):
+        yield from self._chunks
+
+
+class _FakeClient:
+    def __init__(self, mapping: dict) -> None:
+        self.mapping = mapping
+        self.seen: list[str] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def stream(self, method: str, url: str, headers=None):
+        self.seen.append(url)
+        return _FakeStream(self.mapping[url])
+
+
+def test_apk_download_streams_split_github_parts(client, monkeypatch):
+    """100MB 를 넘어 조각으로 올린 APK 는 순서대로 이어 붙여 원본 하나로 내려준다."""
+    base = "https://github.com/o/r/releases/download/apps-latest"
+    _use_github(monkeypatch, base)
+    parts = [b"PK\x03\x04first-half", b"second-half"]
+    monkeypatch.setattr(
+        main_module,
+        "_github_manifest_apps",
+        lambda force=False: {
+            "video-downloader": {
+                "asset_names": ["video-downloader.apk.part1", "video-downloader.apk.part2"],
+                "size_bytes": sum(len(part) for part in parts),
+            }
+        },
+    )
+    _write_apk_meta(
+        "video-downloader",
+        version_name="1.0.0",
+        version_code=1,
+        file_name="video-downloader-1.0.0.apk",
+        size_bytes=sum(len(part) for part in parts),
+    )
+    fake = _FakeClient(
+        {
+            f"{base}/video-downloader.apk.part1": [parts[0]],
+            f"{base}/video-downloader.apk.part2": [parts[1]],
+        }
+    )
+    monkeypatch.setattr(main_module.httpx, "Client", lambda **kwargs: fake)
+
+    response = client.get("/api/apps/video-downloader/download")
+    assert response.status_code == 200
+    assert response.content == b"".join(parts)
+    assert response.headers["x-apk-fallback"] == "github-parts"
+    assert response.headers["content-length"] == str(sum(len(part) for part in parts))
+    assert fake.seen == [f"{base}/video-downloader.apk.part1", f"{base}/video-downloader.apk.part2"]
 
 
 def test_apk_list_marks_available_via_primary(client, monkeypatch):
-    apk = Path(config.APK_DIR) / "auto-touch"
-    apk.mkdir(parents=True, exist_ok=True)
-    (apk / "latest.json").write_text(
-        json.dumps({"version_name": "1.0.17", "file_name": "auto-touch-1.0.17.apk"}),
-        encoding="utf-8",
-    )
+    _write_apk_meta("auto-touch")
     body = client.get("/api/apps").json()
     assert body["apps"][0]["available"] is False  # 주 서버 없음 → 받을 수 없음
     monkeypatch.setattr(config, "SYNC_SOURCE_URL", "https://primary.example")
     body = client.get("/api/apps").json()
     assert body["apps"][0]["available"] is True  # 예비 서버 → 주 서버가 내려 줌
+
+
+def test_apk_list_marks_available_via_github(client, monkeypatch):
+    _use_github(monkeypatch)
+    monkeypatch.setattr(main_module, "_github_manifest_apps", lambda force=False: {"auto-touch": {"asset_names": ["auto-touch.apk"]}})
+    _write_apk_meta("auto-touch")
+    body = client.get("/api/apps").json()
+    assert body["apps"][0]["available"] is True
+
+
+def test_github_manifest_is_read_and_cached(monkeypatch):
+    _use_github(monkeypatch)
+    calls: list[str] = []
+
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        return httpx.Response(
+            200,
+            json={"apps": [{"app_id": "cctv", "asset_names": ["cctv.apk"], "size_bytes": 134419}]},
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr(main_module.httpx, "get", fake_get)
+    main_module._github_manifest_state["at"] = 0.0
+    main_module._github_manifest_state["apps"] = {}
+    assert main_module._github_manifest_apps()["cctv"]["asset_names"] == ["cctv.apk"]
+    assert main_module._github_manifest_apps()["cctv"]["asset_names"] == ["cctv.apk"]
+    assert len(calls) == 1  # 두 번째는 5분 캐시
+
+
+def test_apk_download_404_when_no_local_and_no_fallback(client):
+    _write_apk_meta("cctv")
+    response = client.get("/api/apps/cctv/download")
+    assert response.status_code == 404
+
+
+# --------------------------------------------------------------------------
+# 7. 문자 첨부(media/) 동기화 — 예비 서버에서도 사진을 볼 수 있다
+# --------------------------------------------------------------------------
+def test_export_includes_small_sms_media(client, monkeypatch):
+    monkeypatch.setattr(config, "SYNC_API_KEY", "unit-test-sync-key")
+    monkeypatch.setattr(config, "MEDIA_SYNC_MAX_FILE_BYTES", 1024)
+    monkeypatch.setattr(config, "MEDIA_SYNC_MAX_TOTAL_BYTES", 4096)
+    sms_dir = Path(config.MEDIA_DIR) / "sms"
+    sms_dir.mkdir(parents=True, exist_ok=True)
+    (sms_dir / "7_0.jpg").write_bytes(b"x" * 500)
+    (sms_dir / "8_0.jpg").write_bytes(b"x" * 5000)  # 파일 상한 초과 → 담지 않는다
+
+    payload = client.get("/api/sync/export", headers={"X-Sync-Key": "unit-test-sync-key"}).content
+    manifest = _read_manifest(payload)
+    names = {item["name"] for item in manifest["files"]}
+    assert "data/media/sms/7_0.jpg" in names
+    assert "data/media/sms/8_0.jpg" not in names
+    assert manifest["media"]["included"] == 1
+    assert manifest["media"]["skipped"] == 1
+    assert manifest["data_dir"] == str(config.DATA_DIR)
+
+
+def test_restore_copies_media_and_fixes_attachment_paths(client, monkeypatch, tmp_path):
+    """DB 안 첨부 경로가 다른 DATA_DIR 을 가리키면 이 서버 경로로 고쳐 사진이 보이게 한다."""
+    monkeypatch.setattr(config, "SYNC_API_KEY", "unit-test-sync-key")
+    response = client.post(
+        "/api/sms/incoming",
+        json={
+            "device_id": "010-5656-3939",
+            "sender": "010-1111-2222",
+            "body": "사진 문자",
+            "attachments": [
+                {"filename": "a.jpg", "content_type": "image/jpeg", "data_base64": "aGVsbG8="}
+            ],
+        },
+    )
+    assert response.status_code == 200, response.text
+    payload = sync.build_archive()
+
+    other = tmp_path / "fallback-data"
+    other.mkdir()
+    monkeypatch.setattr(config, "DATA_DIR", other)
+    monkeypatch.setattr(config, "DB_PATH", other / "autodialer.db")
+    monkeypatch.setattr(config, "MEDIA_DIR", other / "media")
+    monkeypatch.setattr(config, "CCTV_CONFIG_PATH", other / "cctv_config.json")
+
+    summary = sync.restore_archive(payload)
+    assert summary["media_added"] == 1
+    copied = list((other / "media").rglob("*.jpg"))
+    assert len(copied) == 1
+    assert copied[0].read_bytes() == b"hello"
+
+    conn = sqlite3.connect(other / "autodialer.db")
+    try:
+        raw = conn.execute("SELECT attachment_paths FROM sms_inbox").fetchone()[0]
+    finally:
+        conn.close()
+    stored = json.loads(raw)[0]["path"]
+    assert stored.startswith(str(other / "media"))

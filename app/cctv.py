@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
 from . import cctv_page, config, settings_store
@@ -436,10 +436,34 @@ def _recording_root() -> Path:
 
 
 def _recording_cache_limit_bytes() -> int:
+    """서버에 잠시 보관하는 녹화 사본의 전체 용량 상한(바이트).
+
+    예비 서버(Render 무료 512MB)는 config 의 역할별 기본값(100MB)이 작용하고,
+    주 서버(오라클)는 2GB 다. CCTV_CACHE_MAX_BYTES 환경변수로 덮어쓸 수 있다.
+    """
+    raw = getattr(config, "CCTV_CACHE_MAX_BYTES", None)
+    if raw is None:
+        try:
+            return max(0, int(getattr(config, "CCTV_RECORDING_CACHE_MB", 2048) or 0)) * 1024 * 1024
+        except (TypeError, ValueError):
+            return 0
     try:
-        return max(0, int(getattr(config, "CCTV_RECORDING_CACHE_MB", 2048) or 0)) * 1024 * 1024
+        return max(0, int(raw))
     except (TypeError, ValueError):
         return 0
+
+
+def _recording_upload_max_bytes() -> int:
+    """폰이 한 번에 올릴 수 있는 녹화 zip 상한. 예비 서버에서는 작게 잡아 메모리·디스크를 보호한다."""
+    raw = (os.getenv("CCTV_UPLOAD_MAX_BYTES") or "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    if (getattr(config, "SERVER_ROLE", "primary") or "").strip() == "fallback":
+        return min(RECORDING_MAX_ZIP_BYTES, 80 * 1024 * 1024)
+    return RECORDING_MAX_ZIP_BYTES
 
 
 def valid_recording_id(value) -> str:
@@ -1073,6 +1097,8 @@ def cctv_recordings(request: Request, device: Optional[str] = None):
             "capacity_bytes": target.recordings_capacity,
             "recording": bool(target.camera.get("recording")),
             "index_age_sec": round(_now() - target.recordings_at) if target.recordings_at else None,
+            "cache_limit_bytes": _recording_cache_limit_bytes(),
+            "cache_used_bytes": sum(int(entry.get("bytes") or 0) for entry in target.recording_cache.values()),
             "server_time": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
     return result
@@ -1255,8 +1281,8 @@ def cctv_recordings_download(
             pass
 
     headers = {"Content-Disposition": 'attachment; filename="cctv-%s.zip"' % rid}
-    return StreamingResponse(
-        iter([zip_path.read_bytes()]),
+    return FileResponse(
+        zip_path,
         media_type="application/zip",
         headers=headers,
         background=BackgroundTask(_cleanup),
@@ -1598,18 +1624,22 @@ async def cctv_camera_recordings_upload(
     x_cctv_device_id: Optional[str] = Header(default=None, alias="X-CCTV-Device-Id"),
     x_cctv_device_name: Optional[str] = Header(default=None, alias="X-CCTV-Device-Name"),
 ):
-    """뷰어가 요청한 구간 하나를 폰이 zip 으로 올린다(raw application/zip)."""
+    """뷰어가 요청한 구간 하나를 폰이 zip 으로 올린다(raw application/zip).
+
+    예비 서버(Render 512MB)에서도 견디도록 본문을 통째로 메모리에 올리지 않고
+    디스크로 흘려 쓰다가, 상한(_recording_upload_max_bytes)을 넘으면 즉시 버린다.
+    """
     require_camera(x_cctv_token, legacy_token)
     rid = valid_recording_id(segment)
     if not rid:
         raise HTTPException(status_code=400, detail="구간 이름이 올바르지 않습니다.")
-    data = await request.body()
-    if not data:
-        raise HTTPException(status_code=400, detail="빈 녹화 파일입니다.")
-    if len(data) > RECORDING_MAX_ZIP_BYTES:
-        raise HTTPException(status_code=413, detail="녹화 파일이 너무 큽니다.")
-    if not data.startswith(b"PK"):
-        raise HTTPException(status_code=400, detail="zip 파일이 아닙니다.")
+    max_bytes = _recording_upload_max_bytes()
+    declared = str(request.headers.get("content-length") or "").strip()
+    if declared.isdigit() and int(declared) > max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail="녹화 파일이 너무 큽니다. 더 짧은 구간으로 나뉘어 올려 주세요.",
+        )
     device_id = x_cctv_device_id or ""
     device_name = x_cctv_device_name or ""
     with _state.lock:
@@ -1621,9 +1651,30 @@ async def cctv_camera_recordings_upload(
     target = base / rid
     shutil.rmtree(target, ignore_errors=True)
     tmp_zip = base / (rid + ".upload.zip")
+    written = 0
+    head = b""
     try:
-        tmp_zip.write_bytes(data)
+        with tmp_zip.open("wb") as handle:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                if len(head) < 2:
+                    head += chunk[: 2 - len(head)]
+                written += len(chunk)
+                if written > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="녹화 파일이 너무 큽니다. 더 짧은 구간으로 나뉘어 올려 주세요.",
+                    )
+                handle.write(chunk)
+        if written == 0:
+            raise HTTPException(status_code=400, detail="빈 녹화 파일입니다.")
+        if head != b"PK":
+            raise HTTPException(status_code=400, detail="zip 파일이 아닙니다.")
         info = _extract_recording(tmp_zip, target)
+    except HTTPException:
+        shutil.rmtree(target, ignore_errors=True)
+        raise
     finally:
         try:
             tmp_zip.unlink()

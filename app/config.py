@@ -59,8 +59,32 @@ CCTV_HEARTBEAT_SEC = int(os.getenv("CCTV_HEARTBEAT_SEC", "4"))
 # 폰이 보내 준 녹화(구간)를 뷰어가 재생할 수 있게 잠시 풀어 두는 폴더.
 # 자동 발신 DB(/data/autodialer.db)와 매크로 백업(macro_backups)과는 완전히 별개다.
 CCTV_RECORDING_DIR = Path(os.getenv("CCTV_RECORDING_DIR") or (DATA_DIR / "cctv_recordings"))
-# 뷰어 재생용으로 서버에 잠시 보관하는 녹화 사본의 전체 용량 상한(MB). 넘으면 오래된 구간부터 지운다.
-CCTV_RECORDING_CACHE_MB = int(os.getenv("CCTV_RECORDING_CACHE_MB", "2048"))
+# 뷰어 재생용으로 서버에 잠시 보관하는 녹화 사본의 전체 용량 상한.
+#   · CCTV_CACHE_MAX_BYTES 가 있으면 그 값을 바이트로 그대로 쓴다.
+#   · 없으면 CCTV_RECORDING_CACHE_MB(MB) → 그것도 없으면 역할별 기본값.
+#     주 서버(오라클) 2048MB, 예비 서버(Render 무료 512MB) 100MB — 메모리·디스크를 넘기지 않게.
+_CCTV_CACHE_DEFAULT_MB = {"fallback": 100}
+
+
+def _cctv_cache_max_bytes() -> int:
+    raw_bytes = (os.getenv("CCTV_CACHE_MAX_BYTES") or "").strip()
+    if raw_bytes:
+        try:
+            return max(0, int(raw_bytes))
+        except ValueError:
+            pass
+    raw_mb = (os.getenv("CCTV_RECORDING_CACHE_MB") or "").strip()
+    if raw_mb:
+        try:
+            return max(0, int(raw_mb)) * 1024 * 1024
+        except ValueError:
+            pass
+    return _CCTV_CACHE_DEFAULT_MB.get((os.getenv("SERVER_ROLE") or "").strip(), 2048) * 1024 * 1024
+
+
+CCTV_CACHE_MAX_BYTES = _cctv_cache_max_bytes()
+# 예전 이름(코드·문서 호환). 실제 상한은 CCTV_CACHE_MAX_BYTES 를 본다.
+CCTV_RECORDING_CACHE_MB = CCTV_CACHE_MAX_BYTES // (1024 * 1024)
 # 초경량 CCTV 앱·서버 설정 백업 보관 폴더.
 # 자동 발신 DB(/data/autodialer.db)·매크로 백업(macro_backups)·녹화(cctv_recordings)와 완전히 분리한다.
 CCTV_SETTINGS_BACKUP_DIR = Path(os.getenv("CCTV_SETTINGS_BACKUP_DIR") or (DATA_DIR / "cctv_settings_backups"))
@@ -82,6 +106,29 @@ SYNC_INTERVAL_SEC = int(os.getenv("SYNC_INTERVAL_SEC", "300"))
 SERVER_ROLE = (os.getenv("SERVER_ROLE") or "primary").strip()
 # 기동할 때 동기화를 기다리는 최대 시간(초). 넘으면 기동을 먼저 끝내고 백그라운드에서 마무리한다.
 SYNC_STARTUP_TIMEOUT_SEC = int(os.getenv("SYNC_STARTUP_TIMEOUT_SEC", "20"))
+
+# ── 예비 서버의 APK 배포(GitHub Releases) ────────────────────────
+# 주 서버가 죽어도 APK 를 내려받을 수 있게, 같은 APK 를 GitHub Release 에도 올려 둔다.
+# 예비 서버에 APK 파일이 없으면 이 릴리스의 자산으로 307 리다이렉트(또는 분할 자산을 이어 붙여 전송)한다.
+APK_GITHUB_BASE_URL = (
+    os.getenv("APK_GITHUB_BASE_URL")
+    or "https://github.com/kinghwon/auto-dial-server/releases/download/apps-latest"
+).strip().rstrip("/")
+# 릴리스에 함께 올린 apps.json(앱별 자산 이름·크기·sha256). 분할 자산 목록도 여기서 읽는다.
+APK_GITHUB_MANIFEST_URL = (
+    os.getenv("APK_GITHUB_MANIFEST_URL") or (f"{APK_GITHUB_BASE_URL}/apps.json" if APK_GITHUB_BASE_URL else "")
+).strip()
+# /api/apps/<app>/upload 로 APK 를 올릴 때 GitHub Release 까지 함께 갱신하려면 토큰(contents: write)을 넣는다.
+# 비어 있으면 GitHub 갱신만 건너뛴다(업로드 자체는 그대로 성공).
+GITHUB_APPS_TOKEN = (os.getenv("GITHUB_APPS_TOKEN") or "").strip()
+GITHUB_APPS_REPO = (os.getenv("GITHUB_APPS_REPO") or "kinghwon/auto-dial-server").strip()
+GITHUB_APPS_RELEASE_TAG = (os.getenv("GITHUB_APPS_RELEASE_TAG") or "apps-latest").strip()
+
+# ── 문자 첨부(media/) 동기화 ──────────────────────────────────────
+# 예비 서버에서도 문자 사진을 볼 수 있게 동기화 압축에 media/ 를 담는다.
+# 파일 하나·전체 상한을 두어 압축이 커지지 않게 한다(예비 서버는 디스크가 임시다).
+MEDIA_SYNC_MAX_FILE_BYTES = int(os.getenv("MEDIA_SYNC_MAX_FILE_BYTES", str(20 * 1024 * 1024)))
+MEDIA_SYNC_MAX_TOTAL_BYTES = int(os.getenv("MEDIA_SYNC_MAX_TOTAL_BYTES", str(40 * 1024 * 1024)))
 
 TZ_NAME = os.getenv("APP_TZ", "Asia/Seoul")
 TZ = ZoneInfo(TZ_NAME)
