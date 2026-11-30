@@ -1174,6 +1174,53 @@ def test_viewer_can_download_a_recording_as_zip(client):
     assert client.get("/api/cctv/recordings/download?device=rec-dev&segment=seg-1").status_code == 401
 
 
+def test_recording_flow_works_on_fallback_role(client, monkeypatch):
+    """예비 서버(Render) 역할에서도 구간 목록·재생·내려받기·지우기 요청이 모두 동작한다."""
+    import io
+    import zipfile
+
+    monkeypatch.setattr(config, "SERVER_ROLE", "fallback")
+    monkeypatch.setattr(config, "CCTV_CACHE_MAX_BYTES", 100 * 1024 * 1024)
+    monkeypatch.delenv("CCTV_UPLOAD_MAX_BYTES", raising=False)
+    assert cctv._recording_upload_max_bytes() == 80 * 1024 * 1024  # 예비 서버 업로드 상한
+    _password_from_config()
+    _send_index(client, [_entry("seg-1", frames=2), _entry("seg-2", started_at=1764402700000)])
+    _login(client)
+
+    listing = client.get("/api/cctv/recordings?device=rec-dev").json()
+    assert listing["count"] == 2
+    assert listing["cache_limit_bytes"] == 100 * 1024 * 1024
+
+    assert client.post("/api/cctv/recordings/request", json={"segment": "seg-1", "device": "rec-dev"}).json()["state"] == "queued"
+    upload = client.post(
+        "/api/cctv/camera/recordings/upload?segment=seg-1",
+        content=_zip_of_recording([0, 500], audio=b"AUDIOSTREAM"),
+        headers={**_camera_headers(), "X-CCTV-Device-Id": "rec-dev"},
+    )
+    assert upload.status_code == 200, upload.text
+    assert upload.json()["frames"] == 2
+
+    status = client.get("/api/cctv/recordings/status?device=rec-dev&segment=seg-1").json()
+    assert status["state"] == "ready"
+    frame = client.get("/api/cctv/recordings/frame?device=rec-dev&segment=seg-1&offset=0")
+    assert frame.status_code == 200
+    assert frame.headers["content-type"] == "image/jpeg"
+    audio = client.get("/api/cctv/recordings/audio?device=rec-dev&segment=seg-1")
+    assert audio.status_code == 200
+
+    download = client.get("/api/cctv/recordings/download?device=rec-dev&segment=seg-1")
+    assert download.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(download.content)) as archive:
+        assert "frames/f00000500.jpg" in archive.namelist()
+
+    deleted = client.post("/api/cctv/recordings/delete", json={"device": "rec-dev", "segments": ["seg-1"]})
+    assert deleted.status_code == 200
+    assert deleted.json()["on_phone"] == 1  # 폰에 지우라고 요청이 쌓인다
+    after = client.get("/api/cctv/recordings?device=rec-dev").json()
+    assert [item["id"] for item in after["recordings"]] == ["seg-2"]
+    assert client.get("/api/cctv/recordings/download?device=rec-dev&segment=seg-1").status_code == 404
+
+
 def test_viewer_page_has_recording_download_and_delete(client):
     _password_from_config()
     _login(client)
