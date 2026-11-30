@@ -1,0 +1,17 @@
+# Render 배포 제외 목록 (Docker 빌드 문맥을 가볍게 유지한다)
+.venv/
+.git/
+.gitignore
+__pycache__/
+*.pyc
+.pytest_cache/
+tests/
+data/
+docs/
+browser/
+*.db
+*.apk
+.env
+.env.example
+docker-compose.yml
+render.yaml

@@ -26,10 +26,10 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import apps_page, cctv, config, db, macro_store, scheduler, settings_store
+from . import apps_page, cctv, config, db, macro_store, scheduler, settings_store, sync
 from .db import json_list
 from .models import (
     ArchiveRestore,
@@ -69,10 +69,14 @@ async def lifespan(app: FastAPI):
     db.init_db()
     if config.SCHEDULER_ENABLED:
         scheduler.start_scheduler()
+    # 예비 서버(Render)라면 주 서버 데이터를 먼저 받아 온 뒤 요청을 받는다.
+    # (주 서버는 SYNC_SOURCE_URL 이 비어 있어 아무 일도 하지 않는다.)
+    sync_task = await sync.startup_sync()
     try:
         yield
     finally:
         scheduler.stop_scheduler()
+        await sync.stop_sync(sync_task)
 
 
 app = FastAPI(
@@ -2845,15 +2849,30 @@ APP_DESCRIPTIONS = {
 APP_LIST_ORDER = ("auto-dialer", "auto-touch", "cctv", "coupon")
 
 
-def _app_apk_available(folder: Path, meta: dict) -> bool:
-    """latest.json 이 가리키는 APK 파일이 실제로 있는지(경로 탈출 포함 검사)."""
+def _fallback_apk_url(app_id: str) -> str:
+    """APK 파일이 이 서버에 없을 때 돌려 줄 주 서버 주소(예비 서버 전용).
+
+    APK 본체(수백 MB)는 동기화로 받아 오지 않으므로, 예비 서버에서는
+    주 서버가 살아 있는 동안 파일 내려받기를 주 서버로 넘긴다.
+    """
+    source = (getattr(config, "SYNC_SOURCE_URL", "") or "").strip().rstrip("/")
+    if not source or not APK_ID_PATTERN.match((app_id or "").strip()):
+        return ""
+    return f"{source}/api/apps/{app_id.strip()}/download"
+
+
+def _app_apk_available(folder: Path, meta: dict, app_id: str = "") -> bool:
+    """latest.json 이 가리키는 APK 파일이 실제로 있는지(경로 탈출 때 포함 검사)."""
     file_name = str(meta.get("file_name") or "").strip()
     if not file_name or "/" in file_name or "\\" in file_name or ".." in file_name:
         return False
     try:
-        return (folder / file_name).is_file()
+        if (folder / file_name).is_file():
+            return True
     except OSError:
-        return False
+        pass
+    # 예비 서버: 파일은 없지만 주 서버가 내려 줄 수 있으면 '받을 수 있음'으로 본다.
+    return bool(_fallback_apk_url(app_id))
 
 
 def _app_sort_key(app_id: str) -> tuple:
@@ -2895,7 +2914,7 @@ def _list_app_apks(request: Optional[Request]) -> list[dict]:
                 "updated_at_text": local_str(updated_at, "%Y-%m-%d %H:%M") if updated_at else "",
                 "release_notes": str(meta.get("release_notes") or ""),
                 "download_url": f"{base}/api/apps/{app_id}/download",
-                "available": _app_apk_available(folder, meta),
+                "available": _app_apk_available(folder, meta, app_id),
             }
         )
     items.sort(key=lambda item: _app_sort_key(item["app_id"]))
@@ -2921,6 +2940,10 @@ def app_apk_download(app_id: str):
         raise HTTPException(status_code=404, detail="APK 파일 정보가 올바르지 않습니다.")
     path = _app_apk_dir(app_id) / file_name
     if not path.is_file():
+        # 예비 서버에는 APK 본체가 없다 — 주 서버가 살아 있으면 그쪽으로 넘긴다.
+        fallback = _fallback_apk_url(app_id)
+        if fallback:
+            return RedirectResponse(fallback, status_code=307)
         raise HTTPException(status_code=404, detail="APK 파일이 서버에 없습니다.")
     version_name = str(meta.get("version_name") or "latest").strip() or "latest"
     return FileResponse(
@@ -3178,6 +3201,7 @@ def coupon_settings_delete(backup_id: str):
 
 app.include_router(cctv.router)
 app.include_router(apps)
+app.include_router(sync.router)
 app.include_router(api)
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

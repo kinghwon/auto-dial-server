@@ -808,7 +808,8 @@ def test_schedule_copy_is_paused_and_keeps_settings(client):
 
 
 def test_schedule_copy_custom_name_and_enabled(client):
-    source = make_schedule(client, name="저녁", start_at="2026-11-25T19:00")
+    # 시작 시각은 '오늘' 기준 미래로 잡는다(테스트가 실행 날짜에 흔들리지 않도록).
+    source = make_schedule(client, name="저녁", start_at=_future_start(days=3, hour=19))
     body = client.post(
         f"/api/schedules/{source['id']}/copy", json={"enabled": True, "name": "저녁 2"}
     ).json()
@@ -1593,6 +1594,8 @@ def test_create_schedule_rejects_unknown_order_mode(client):
 def test_update_schedule_changes_all_fields(client):
     schedule = make_schedule(client, numbers=["010-6600-0001", "010-6600-0002", "010-6600-0003"], repeat_count=2)
     new_numbers = ["010-6600-0011", "010-6600-0012", "010-6600-0013", "010-6600-0014"]
+    # 시작 시각은 '오늘' 기준 미래로 잡는다(테스트가 실행 날짜에 흔들리지 않도록).
+    new_start = _future_start(days=2, hour=14)
 
     response = client.patch(
         f"/api/schedules/{schedule['id']}",
@@ -1603,7 +1606,7 @@ def test_update_schedule_changes_all_fields(client):
             "order_mode": "random",
             "max_call_duration_sec": 45,
             "device_id": "010-9000-0019",
-            "start_at": "2026-11-25T14:30",
+            "start_at": new_start,
             "recurrence": "weekly",
         },
     )
@@ -1619,8 +1622,8 @@ def test_update_schedule_changes_all_fields(client):
     assert body["max_call_duration_sec"] == 45
     assert body["device_id"] == "010-9000-0019"
     assert body["recurrence"] == "weekly"
-    assert parse_dt(body["start_at"]) == datetime(2026, 11, 25, 14, 30, tzinfo=TZ)
-    assert parse_dt(body["next_run_at"]) == datetime(2026, 11, 25, 14, 30, tzinfo=TZ)
+    assert parse_dt(body["start_at"]) == parse_dt(new_start)
+    assert parse_dt(body["next_run_at"]) == parse_dt(new_start)
 
     # 수정한 내용대로 실제 작업이 만들어진다
     client.post(f"/api/schedules/{schedule['id']}/run-now")
@@ -1678,17 +1681,19 @@ def test_update_start_at_reactivates_finished_schedule(client):
     assert row["next_run_at"] is None
     conn.close()
 
-    updated = client.patch(f"/api/schedules/{schedule['id']}", json={"start_at": "2026-11-26T10:00"}).json()["schedule"]
+    reactivate_start = _future_start(days=2, hour=10)
+    updated = client.patch(f"/api/schedules/{schedule['id']}", json={"start_at": reactivate_start}).json()["schedule"]
     assert updated["status"] == "active"
-    assert parse_dt(updated["next_run_at"]) == datetime(2026, 11, 26, 10, 0, tzinfo=TZ)
+    assert parse_dt(updated["next_run_at"]) == parse_dt(reactivate_start)
 
     # 상태를 명시해서 보내면 그 값이 우선한다
+    paused_start = _future_start(days=3, hour=10)
     paused = client.patch(
         f"/api/schedules/{schedule['id']}",
-        json={"start_at": "2026-11-27T10:00", "status": "paused"},
+        json={"start_at": paused_start, "status": "paused"},
     ).json()["schedule"]
     assert paused["status"] == "paused"
-    assert parse_dt(paused["next_run_at"]) == datetime(2026, 11, 27, 10, 0, tzinfo=TZ)
+    assert parse_dt(paused["next_run_at"]) == parse_dt(paused_start)
 
 
 def test_update_schedule_status_patch_compatible(client):

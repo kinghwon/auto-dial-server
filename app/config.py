@@ -70,6 +70,19 @@ MAX_SETTINGS_BACKUPS = int(os.getenv("MAX_SETTINGS_BACKUPS", "100"))
 # 자동 발신 DB·매크로 백업·CCTV 녹화·CCTV 설정 백업과 완전히 분리한다.
 COUPON_SETTINGS_BACKUP_DIR = Path(os.getenv("COUPON_SETTINGS_BACKUP_DIR") or (DATA_DIR / "coupon_settings_backups"))
 
+# ── 예비 서버(Render) 동기화 ─────────────────────────────────────
+# 이 서버가 다른 서버(주 서버)에서 데이터를 받아 올 때 쓰는 원본 주소.
+# 비어 있으면 동기화는 꺼진 채 동작한다(주 서버인 오라클은 비워 둔다).
+SYNC_SOURCE_URL = (os.getenv("SYNC_SOURCE_URL") or "").strip().rstrip("/")
+# 동기화 API(내보내기/받기/상태)의 공용 비밀 키. **비어 있으면 API 가 아예 잠긴다(403)**.
+SYNC_API_KEY = (os.getenv("SYNC_API_KEY") or "").strip()
+# 주 서버에서 데이터를 다시 받아 오는 주기(초). 0 이면 기동할 때 한 번만 받는다.
+SYNC_INTERVAL_SEC = int(os.getenv("SYNC_INTERVAL_SEC", "300"))
+# 이 서버의 역할(primary · fallback) — /api/sync/status 에 그대로 보여 준다.
+SERVER_ROLE = (os.getenv("SERVER_ROLE") or "primary").strip()
+# 기동할 때 동기화를 기다리는 최대 시간(초). 넘으면 기동을 먼저 끝내고 백그라운드에서 마무리한다.
+SYNC_STARTUP_TIMEOUT_SEC = int(os.getenv("SYNC_STARTUP_TIMEOUT_SEC", "20"))
+
 TZ_NAME = os.getenv("APP_TZ", "Asia/Seoul")
 TZ = ZoneInfo(TZ_NAME)
 

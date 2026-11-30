@@ -1,0 +1,38 @@
+# Render Blueprint — 무료 예비 서버(주 서버가 죽어도 앱이 계속 동작하게 하는 이중화)
+#
+# · 주 서버: 오라클 `https://168.110.24.43.sslip.io` (데이터 원본, 스케줄러 켜짐)
+# · 예비 서버: 이 Render 무료 Web Service (데이터만 받아서 응답, 스케줄러 꺼짐)
+#
+# 대시보드에서 직접 만든 서비스도 같은 값을 쓰므로, 이 파일은 설정을 남겨 두는 문서 역할도 한다.
+# `sync: false` 인 값은 Render 대시보드에서 직접 채운다(비밀 값이라 저장소에 두지 않는다).
+services:
+  - type: web
+    name: auto-dial-server-fallback
+    runtime: docker
+    plan: free            # 무료 플랜 — 카드 등록·유료 전환 없이 쓴다
+    region: singapore     # 무료 플랜 지원 리전 중 가장 가까운 곳
+    branch: main
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: DATA_DIR
+        value: /data
+      # 이 서버가 '예비'임을 /api/sync/status 에 표시한다.
+      - key: SERVER_ROLE
+        value: fallback
+      # ★ 중요: 예비 서버는 스케줄러를 끈다. 켜 두면 주 서버와 같은 전화·문자를 두 번 보낸다.
+      - key: SCHEDULER_ENABLED
+        value: "0"
+      # 데이터 원본(주 서버)
+      - key: SYNC_SOURCE_URL
+        value: https://168.110.24.43.sslip.io
+      # 동기화 공용 비밀 키(주 서버와 같은 값). Render 대시보드에서 직접 입력한다.
+      - key: SYNC_API_KEY
+        sync: false
+      # 주 서버에서 다시 받아 오는 주기(초)
+      - key: SYNC_INTERVAL_SEC
+        value: "300"
+      # APK download_url 등에 쓰는 이 서버의 공개 주소(예: https://auto-dial-server-fallback.onrender.com)
+      - key: PUBLIC_BASE_URL
+        sync: false
