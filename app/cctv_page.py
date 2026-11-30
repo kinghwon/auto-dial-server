@@ -1003,11 +1003,13 @@ VIEWER_HTML = """<!DOCTYPE html>
     return m + ':' + ('0' + (total % 60)).slice(-2);
   }
 
+  // 구간 시각은 앱과 같은 'YYYY-MM-DD HH:MM:SS' 로 보여 준다(v1.0.10).
   function fmtWhen(ms) {
     if (!ms) return '-';
     var d = new Date(Number(ms));
     var p = function (n) { return (n < 10 ? '0' : '') + n; };
-    return (d.getMonth() + 1) + '월 ' + d.getDate() + '일 ' + p(d.getHours()) + ':' + p(d.getMinutes());
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
+      + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
   }
 
   function loadRecList() {

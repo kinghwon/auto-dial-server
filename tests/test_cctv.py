@@ -1221,6 +1221,17 @@ def test_recording_flow_works_on_fallback_role(client, monkeypatch):
     assert client.get("/api/cctv/recordings/download?device=rec-dev&segment=seg-1").status_code == 404
 
 
+def test_viewer_recording_time_uses_full_date_and_seconds(client):
+    """구간 시각은 앱과 같은 `YYYY-MM-DD HH:MM:SS` 로 보여 준다(v1.0.10)."""
+    _password_from_config()
+    _login(client)
+    page = client.get("/cctv").text
+    assert "getFullYear()" in page
+    assert "getSeconds()" in page
+    # 예전 '월/일' 표기는 쓰지 않는다.
+    assert "'월 ' +" not in page
+
+
 def test_viewer_page_has_recording_download_and_delete(client):
     _password_from_config()
     _login(client)
