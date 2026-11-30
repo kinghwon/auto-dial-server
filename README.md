@@ -1,0 +1,121 @@
+# 자동 발신 서버 (auto-dial-server)
+
+여러 대의 안드로이드 폰을 한 곳에서 관리하며 예약 전화·문자를 보내고, 수신 문자를 텔레그램으로 전달하는 FastAPI + SQLite 서버입니다.
+이 저장소는 **서버 코드**와 앱 APK 배포 API(`/api/apps`)·CCTV·쿠폰 관리 지원을 함께 담고 있습니다.
+
+```
+[안드로이드 폰들] ──┐
+                    ├─→ 주 서버(오라클, Tokyo)  ←── 웹 대시보드
+[웹 대시보드/앱]  ──┘        │  기동·5분마다 데이터 내려줌
+                             └─→ 예비 서버(Render, Singapore)  ← 주 서버가 죽어도 조회·다운로드 계속
+```
+
+## 1. 서버 주소
+
+| 역할 | 주소 | 특징 |
+|---|---|---|
+| **주 서버 (원본)** | `https://168.110.24.43.sslip.io` | 오라클 Always Free (Tokyo). 스케줄러 켜짐 — 전화·문자를 실제로 보내는 곳 |
+| **예비 서버 (사본)** | `https://auto-dial-server-fallback.onrender.com` | Render 무료 Web Service (Singapore). 스케줄러 **꺼짐**, 데이터만 주 서버에서 받아 옴 |
+| (예전) Railway | `https://auto-dial-server-production.up.railway.app` | 2026-12 말 무료 체험 종료 예정, 더 이상 쓰지 않음 |
+
+## 2. 로컬 실행
+
+```bash
+cd projects/auto-dial-server-repo
+./run.sh                 # 첫 실행 시 .venv 생성 + 패키지 설치 후 0.0.0.0:8000
+```
+
+테스트:
+
+```bash
+.venv/bin/python -m pytest        # 347개
+```
+
+## 3. 예비 서버(Render) 이중화 구조
+
+### 3-1. 왜 필요한가
+
+Render 무료 인스턴스는 ① 15분 미사용 시 절전(첫 요청 50초~1분), ② 재시작·재배포 때 로컬 디스크(`/data`)가 비워집니다.
+그래서 예비 서버는 **켜질 때마다 주 서버에서 필수 데이터를 받아 복원**하고, 5분마다 다시 확인합니다.
+
+### 3-2. 동기화 API (`app/sync.py`)
+
+| 엔드포인트 | 하는 일 |
+|---|---|
+| `GET /api/sync/export` | 지금 데이터를 `tar.gz` 한 덩어리로 내려 줌 (약 25KB) |
+| `POST /api/sync/pull` | 이 서버가 `SYNC_SOURCE_URL` 에서 즉시 받아 옴 |
+| `GET /api/sync/status` | 역할·마지막 성공/실패 시각·데이터 개수(비밀 값 없음) |
+
+모두 `X-Sync-Key: <SYNC_API_KEY>` 헤더가 필요하고, **`SYNC_API_KEY` 가 비어 있으면 403 으로 아예 잠깁니다**(실수로 데이터가 공개되지 않도록).
+
+담는 것:
+
+* `autodialer.db` — SQLite **온라인 백업**으로 일관된 사본 (기기·스케줄·대기열·수신문자·설정)
+* `cctv_config.json` — CCTV 카메라 토큰·세션 키
+* `cctv_settings_backups/` · `coupon_settings_backups/` · `macro_backups/` — 앱 설정·매크로 백업
+* `apks/{app_id}/latest.json` — 앱 최신 버전 정보 (APK 본체는 용량이 커서 담지 않음)
+
+담지 않는 것: APK 본체(수백 MB), CCTV 녹화, 문자 첨부, 휘발성 로그.
+
+### 3-3. 복원 안전장치
+
+* 압축을 **임시 폴더에서 먼저 검사** — 경로 탈출(`..`)·링크 거부, `manifest.json` 확인, DB `sha256` 일치, `PRAGMA integrity_check` 통과, 필수 표 존재.
+* 기존 DB 는 `autodialer.db.pre-sync` 로 한 벌 남기고 **원자적 교체**(임시 파일 → `os.replace`).
+* 설정·매크로 백업은 **더하기만 함** — 예비 서버에 이미 있는 백업은 지우지 않음(매크로는 이름 기준, 최신 `updated_at` 우선).
+* 실패해도 서버는 뜨고, 기존 데이터로 동작하며 `/api/sync/status` 의 `last_error` 에 남음.
+
+### 3-4. 예비 서버 환경변수 (Render 대시보드 → Environment)
+
+| 키 | 값 | 설명 |
+|---|---|---|
+| `SERVER_ROLE` | `fallback` | `/api/sync/status` 에 역할 표시 |
+| `SCHEDULER_ENABLED` | `0` | **필수** — 켜면 주 서버와 전화·문자를 두 번 보냄 |
+| `SYNC_SOURCE_URL` | `https://168.110.24.43.sslip.io` | 데이터 원본(주 서버) |
+| `SYNC_API_KEY` | (비밀) | 주 서버와 **같은 값**. 작업 공간 `projects/auto-dialer/render-sync-key.txt` 에 보관 |
+| `SYNC_INTERVAL_SEC` | `300` | 다시 받아 오는 주기(초) |
+| `APP_TZ` | `Asia/Seoul` | 시간대 |
+
+주 서버(오라클) 쪽에는 `SYNC_API_KEY` 만 있습니다: `/etc/auto-dial-server.env`(root 600) + systemd drop-in `/etc/systemd/system/auto-dial-server.service.d/sync.conf`(`EnvironmentFile=...`).
+
+### 3-5. 예비 서버에서의 APK 내려받기
+
+APK 본체는 동기화하지 않으므로, 예비 서버의 `/api/apps/{app}/download` 는 파일이 없으면 **주 서버로 307 리다이렉트**합니다.
+(주 서버가 죽어 있는 동안에는 APK 다운로드가 되지 않습니다 — 앱 실행·조회에는 영향 없음.)
+
+### 3-6. 무료 플랜 제약
+
+* 15분 미사용 시 절전 → **첫 요청이 50초~1분** 걸릴 수 있음(그 뒤로는 정상 속도).
+* 512MB RAM / 0.1 CPU, **영구 디스크 없음** → 재시작마다 `/data` 초기화(위 동기화로 복구).
+* 월 750 인스턴스 시간 무료.
+* SSH·스케일링·one-off job 없음.
+
+## 4. 배포 절차
+
+### 4-1. 코드 수정 → GitHub → 주 서버(오라클)
+
+```bash
+# 1) 저장소에 푸시
+git -C projects/auto-dial-server-repo push origin main
+
+# 2) 오라클에 반영 (ssh 바이너리 대신 paramiko 사용, 예: 변경된 app/*.py 업로드)
+#    /opt/auto-dial-server/app/ 에 파일 올린 뒤
+sudo systemctl restart auto-dial-server
+# 3) 확인
+curl -s https://168.110.24.43.sslip.io/api/health
+```
+
+### 4-2. 예비 서버(Render) 재배포
+
+이 서비스는 **공개 Git 저장소 URL 로 만든 서비스**라 자동 배포(auto-deploy)가 없습니다. 코드를 바꿨을 때는 대시보드에서
+`Manual Deploy → Deploy latest commit` 을 누르거나, 서비스 Settings 의 Deploy Hook URL 로 `POST` 합니다.
+(`render.yaml` 은 같은 설정을 문서로 남겨 둔 것으로, 지금 서비스는 대시보드에서 만든 것이라 이 파일과 연결되어 있지 않습니다. 자동 배포를 원하면 Render 계정에 GitHub 를 연결해야 합니다 — 그 경우 Render 가 저장소 접근 권한을 갖게 됩니다.)
+
+## 5. 주요 환경변수 (서버 공통)
+
+| 키 | 기본값 | 설명 |
+|---|---|---|
+| `DATA_DIR` / `DB_PATH` | `./data` / `./data/autodialer.db` | 데이터 위치 |
+| `SERVER_API_KEY` | (빈 값) | 대시보드/앱 공통 키. 비면 인증 없음 |
+| `PUBLIC_BASE_URL` | (요청 주소) | APK `download_url` 에 쓸 공개 주소 |
+| `SCHEDULER_ENABLED` | `1` | 스케줄러 on/off |
+| `SYNC_*` | 위 3-4 표 | 예비 서버 동기화 |
