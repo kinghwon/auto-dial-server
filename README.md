@@ -28,7 +28,7 @@ cd projects/auto-dial-server-repo
 테스트:
 
 ```bash
-.venv/bin/python -m pytest        # 389개
+.venv/bin/python -m pytest        # 399개 (2026-12-01 기준, 날짜 의존 test_end_date_created_and_returned 1건 제외)
 ```
 
 ## 3. 예비 서버(Render) 이중화 구조
@@ -53,6 +53,7 @@ Render 무료 인스턴스는 ① 15분 미사용 시 절전(첫 요청 50초~1�
 * `autodialer.db` — SQLite **온라인 백업**으로 일관된 사본 (기기·스케줄·대기열·수신문자·설정)
 * `cctv_config.json` — CCTV 카메라 토큰·세션 키
 * `cctv_settings_backups/` · `coupon_settings_backups/` · `macro_backups/` — 앱 설정·매크로 백업
+* `coupon_sync/` — **쿠폰 관리 쿠폰·사진**(쿠폰 하나에 JSON 하나 + `images/<id>.jpg`) — 예비 서버에서도 같은 쿠폰을 보고 쓸 수 있음
 * `apks/{app_id}/latest.json` — 앱 최신 버전 정보 (APK 본체는 용량이 커서 담지 않음)
 * `media/…` — **문자 첨부(사진)** 중 작은 파일 (파일 하나 20MB·전체 40MB 상한, `MEDIA_SYNC_MAX_*`) — 예비 서버에서도 받은 문자 사진을 볼 수 있음
 
@@ -99,6 +100,26 @@ APK 본체는 동기화하지 않으므로, 예비 서버의 `/api/apps/{app}/do
   `/api/cctv/recordings` 응답의 `cache_limit_bytes`·`cache_used_bytes`, `/api/health` 의 `cctv_cache_max_bytes` 로 확인할 수 있습니다.
 * 월 750 인스턴스 시간 무료.
 * SSH·스케일링·one-off job 없음.
+
+## 3-7. 쿠폰 관리 쿠폰·이미지 동기화 API (`app/coupon_sync.py`)
+
+'쿠폰 관리' 앱(v1.0.1+)이 **여러 기기에서 같은 쿠폰을 함께 관리**할 때 쓰는 API 입니다.
+자동 발신 DB·매크로 백업·CCTV 와 **완전히 분리된 폴더**에 둡니다: `{DATA_DIR}/coupon_sync/coupons/<id>.json`, `{DATA_DIR}/coupon_sync/images/<id>.jpg`.
+
+| 엔드포인트 | 하는 일 |
+|---|---|
+| `POST /api/coupon-sync/sync` | 기기가 바꾼 쿠폰을 올리고(`push`·`deletes`), `since` 이후 바뀐 쿠폰을 내려 줌 |
+| `GET /api/coupon-sync/coupons?since=` | 쿠폰 목록(읽기 전용 — 예비 서버에서도 조회) |
+| `GET /api/coupon-sync/coupons/{id}` | 쿠폰 하나 |
+| `DELETE /api/coupon-sync/coupons/{id}` | 삭제(기록은 `deleted: true` 무덤 표시로 남김) |
+| `PUT /api/coupon-sync/coupons/{id}/image` | 쿠폰 사진 업로드(본문 JPEG, 최대 8MB) |
+| `GET /api/coupon-sync/coupons/{id}/image` | 쿠폰 사진 내려받기 |
+| `GET /api/coupon-sync/status` | 쿠폰·사진 수, 마지막 변경 시각 |
+
+* 같은 쿠폰은 `updated_at`(기기 시각, ms)이 **더 큰 쪽**이 이깁니다. 앱은 마지막으로 맞춘 시각(`since`) 이후 것만 받아 갑니다.
+* 삭제는 파일을 지우지 않고 `deleted: true` 로 남겨 **다른 기기가 그 삭제를 받아 갈 수 있게** 합니다(사진만 지움).
+* 비밀 값은 담지 않습니다(쿠폰 이름·유효기간·사용 기록·바코드 번호뿐). 앱은 키 없이 호출합니다.
+* 예비 서버(Render)에서도 같은 API 가 돌고, `coupon_sync/` 는 `/api/sync/export` 에도 담겨 사본이 복원됩니다(더 새로운 쪽 우선).
 
 ## 4. 배포 절차
 

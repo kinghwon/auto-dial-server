@@ -93,6 +93,12 @@ MAX_SETTINGS_BACKUPS = int(os.getenv("MAX_SETTINGS_BACKUPS", "100"))
 # '쿠폰 관리' 앱 설정 백업 보관 폴더 (전 앱 공통 표준 7번).
 # 자동 발신 DB·매크로 백업·CCTV 녹화·CCTV 설정 백업과 완전히 분리한다.
 COUPON_SETTINGS_BACKUP_DIR = Path(os.getenv("COUPON_SETTINGS_BACKUP_DIR") or (DATA_DIR / "coupon_settings_backups"))
+# '쿠폰 관리' 쿠폰·이미지 동기화(여러 기기 공동 관리) 보관 폴더.
+# 쿠폰 하나에 JSON 파일 하나(삭제 표시 포함) + 사진(images/<id>.jpg)으로 둔다.
+# 자동 발신 DB·매크로 백업·CCTV·쿠폰 설정 백업과 완전히 분리한다.
+COUPON_SYNC_DIR = Path(os.getenv("COUPON_SYNC_DIR") or (DATA_DIR / "coupon_sync"))
+# 쿠폰 사진 한 장의 최대 크기(바이트) — 앱은 2200px JPEG 로 저장한다.
+COUPON_SYNC_MAX_IMAGE_BYTES = int(os.getenv("COUPON_SYNC_MAX_IMAGE_BYTES", str(8 * 1024 * 1024)))
 
 # ── 예비 서버(Render) 동기화 ─────────────────────────────────────
 # 이 서버가 다른 서버(주 서버)에서 데이터를 받아 올 때 쓰는 원본 주소.

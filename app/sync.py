@@ -120,6 +120,11 @@ def _media_dir() -> Path:
     return Path(getattr(config, "MEDIA_DIR", _data_dir() / "media"))
 
 
+def _coupon_sync_dir() -> Path:
+    """'쿠폰 관리' 쿠폰·이미지 동기화 폴더(`coupon_sync/`)."""
+    return Path(getattr(config, "COUPON_SYNC_DIR", _data_dir() / "coupon_sync"))
+
+
 # --------------------------------------------------------------------------
 # 상태 파일
 # --------------------------------------------------------------------------
@@ -240,6 +245,19 @@ def _collect_files() -> list[tuple[Path, str]]:
             latest = folder / "latest.json"
             if latest.is_file():
                 items.append((latest, f"{DATA_PREFIX}apks/{folder.name}/latest.json"))
+
+    # '쿠폰 관리' 쿠폰·사진 동기화 — 예비 서버에서도 같은 쿠폰을 보고 쓸 수 있게 담는다.
+    coupon_root = _coupon_sync_dir()
+    if coupon_root.is_dir():
+        try:
+            coupon_paths = sorted(p for p in coupon_root.rglob("*") if p.is_file())
+        except OSError:
+            coupon_paths = []
+        for path in coupon_paths:
+            if path.name.endswith((".part", ".tmp")):
+                continue
+            rel = path.relative_to(coupon_root).as_posix()
+            items.append((path, f"{DATA_PREFIX}coupon_sync/{rel}"))
     return items
 
 
@@ -352,6 +370,7 @@ def build_archive() -> bytes:
                 "devices": _count_rows("devices"),
                 "schedules": _count_rows("schedules"),
                 "sms_inbox": _count_rows("sms_inbox"),
+                "coupons": _count_coupon_sync(),
             },
         }
 
@@ -365,6 +384,16 @@ def build_archive() -> bytes:
             for path, arc_name in staged:
                 tar.add(str(path), arcname=arc_name, recursive=False)
     return buffer.getvalue()
+
+
+def _count_coupon_sync() -> int:
+    """동기화 중인 쿠폰 수(삭제 표시는 빼고, 실패는 0)."""
+    try:
+        from . import coupon_sync
+
+        return int(coupon_sync.status().get("count") or 0)
+    except Exception:  # noqa: BLE001 - 내보내기는 어떤 오류에도 계속돼야 한다
+        return 0
 
 
 def _count_rows(table: str) -> int:
@@ -504,6 +533,46 @@ def _merge_macro_backups(src_file: Path, dest_file: Path) -> int:
     )
     tmp.replace(dest_file)
     return added
+
+
+def _restore_coupon_sync(src_dir: Path, dest_dir: Path) -> dict:
+    """쿠폰·사진 동기화 데이터를 받아 온다.
+
+    기기 사이 동기화와 같은 규칙(`updated_at` 이 큰 쪽이 이긴다)을 쓴다 —
+    예비 서버에 이미 더 새로운 쿠폰이 있으면 덮어쓰지 않는다.
+    """
+    from . import coupon_sync as coupon_store
+
+    summary = {"records": 0, "images": 0}
+    touched: set[str] = set()
+    src_coupons = src_dir / "coupons"
+    if src_coupons.is_dir():
+        for path in sorted(src_coupons.glob("*.json")):
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            record, applied = coupon_store.upsert_coupon(payload)
+            if record is None:
+                continue
+            if applied:
+                summary["records"] += 1
+            touched.add(str(record.get("id")))
+    src_images = src_dir / "images"
+    if src_images.is_dir():
+        dest_images = dest_dir / "images"
+        dest_images.mkdir(parents=True, exist_ok=True)
+        for path in sorted(p for p in src_images.iterdir() if p.is_file()):
+            target = dest_images / path.name
+            if target.exists() and path.stem not in touched:
+                continue
+            tmp = target.with_name(target.name + ".part")
+            shutil.copyfile(path, tmp)
+            tmp.replace(target)
+            summary["images"] += 1
+    return summary
 
 
 def _rewrite_attachment_paths(db_path: Path, old_root: str, new_root: str) -> int:
@@ -664,6 +733,14 @@ def restore_archive(payload: bytes) -> dict:
             added = _copy_add_only(src_media, media_dir)
             summary["media_added"] = added
             summary["files"] += added
+
+        # 6) 쿠폰·사진 동기화 — 예비 서버에서도 같은 쿠폰을 보고 쓴다
+        src_coupon_sync = src_data / "coupon_sync"
+        if src_coupon_sync.is_dir():
+            coupon_summary = _restore_coupon_sync(src_coupon_sync, _coupon_sync_dir())
+            summary["coupon_records"] = coupon_summary["records"]
+            summary["coupon_images"] = coupon_summary["images"]
+            summary["files"] += coupon_summary["records"] + coupon_summary["images"]
 
         return summary
     finally:
