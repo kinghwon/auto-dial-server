@@ -2828,8 +2828,8 @@ def _app_apk_meta(app_id: str, meta: dict, request: Optional[Request]) -> dict:
 
 @apps.get("/{app_id}/latest")
 def app_apk_latest(app_id: str, request: Request):
-    """앱 업데이트 확인용 최신 버전 정보."""
-    meta = _read_apk_latest(app_id)
+    """앱 업데이트 확인용 최신 버전 정보(로컬 latest.json → 없으면 GitHub Release 목록)."""
+    meta = _apk_meta(app_id)
     if meta is None:
         raise HTTPException(status_code=404, detail="등록된 APK가 없습니다.")
     return _app_apk_meta(app_id.strip(), meta, request)
@@ -2971,15 +2971,43 @@ def _stream_apk_parts(app_id: str, urls: list[str], meta: dict) -> StreamingResp
 def _app_apk_available(folder: Path, meta: dict, app_id: str = "") -> bool:
     """latest.json 이 가리키는 APK 파일이 실제로 있는지(경로 탈출 때 포함 검사)."""
     file_name = str(meta.get("file_name") or "").strip()
-    if not file_name or "/" in file_name or "\\" in file_name or ".." in file_name:
-        return False
-    try:
-        if (folder / file_name).is_file():
-            return True
-    except OSError:
-        pass
+    if file_name and "/" not in file_name and "\\" not in file_name and ".." not in file_name:
+        try:
+            if (folder / file_name).is_file():
+                return True
+        except OSError:
+            pass
     # 예비 서버: 파일은 없지만 GitHub Release(또는 주 서버)가 내려 줄 수 있으면 '받을 수 있음'으로 본다.
     return bool(_fallback_apk_urls(app_id))
+
+
+def _github_apk_meta(app_id: str) -> Optional[dict]:
+    """GitHub Release 의 apps.json 에서 만든 latest.json 대신 쓸 버전 정보(예비 서버 전용).
+
+    예비 서버가 막 깨어나(/data 가 비었고) 주 서버도 죽어 동기화를 못 한 경우에도
+    앱 목록·업데이트 확인·APK 내려받기가 되게 한다.
+    """
+    entry = _github_manifest_apps().get((app_id or "").strip())
+    if not isinstance(entry, dict) or not entry:
+        return None
+    return {
+        "app_id": (app_id or "").strip(),
+        "version_code": int(entry.get("version_code") or 0),
+        "version_name": str(entry.get("version_name") or ""),
+        "file_name": "",
+        "sha256": str(entry.get("sha256") or ""),
+        "size_bytes": int(entry.get("size_bytes") or 0),
+        "release_notes": str(entry.get("release_notes") or ""),
+        "updated_at": str(entry.get("updated_at") or ""),
+    }
+
+
+def _apk_meta(app_id: str) -> Optional[dict]:
+    """이 서버의 latest.json → 없으면 GitHub Release 목록에서 버전 정보를 찾는다."""
+    meta = _read_apk_latest(app_id)
+    if meta is not None:
+        return meta
+    return _github_apk_meta(app_id)
 
 
 def _app_sort_key(app_id: str) -> tuple:
@@ -2988,15 +3016,41 @@ def _app_sort_key(app_id: str) -> tuple:
     return (1, 0, app_id)
 
 
+def _app_apk_item(app_id: str, meta: dict, folder: Path, base: str) -> dict:
+    updated_at = str(meta.get("updated_at") or "")
+    size_bytes = int(meta.get("size_bytes") or 0)
+    return {
+        "app_id": app_id,
+        "display_name": APP_DISPLAY_NAMES.get(app_id, app_id),
+        "description": APP_DESCRIPTIONS.get(app_id, ""),
+        "version_code": int(meta.get("version_code") or 0),
+        "version_name": str(meta.get("version_name") or ""),
+        "file_name": str(meta.get("file_name") or ""),
+        "sha256": str(meta.get("sha256") or ""),
+        "size_bytes": size_bytes,
+        "size_text": apps_page.format_size(size_bytes),
+        "updated_at": updated_at,
+        "updated_at_text": local_str(updated_at, "%Y-%m-%d %H:%M") if updated_at else "",
+        "release_notes": str(meta.get("release_notes") or ""),
+        "download_url": f"{base}/api/apps/{app_id}/download",
+        "available": _app_apk_available(folder, meta, app_id),
+    }
+
+
 def _list_app_apks(request: Optional[Request]) -> list[dict]:
-    """서버에 APK 를 올린 앱들의 최신 버전 정보를 돌려준다."""
+    """서버에 APK 를 올린 앱들의 최신 버전 정보를 돌려준다.
+
+    로컬 latest.json 이 없어도(예비 서버가 막 깨어나 동기화 전일 때) GitHub Release 목록의
+    앱은 함께 보여 준다 — APK 는 GitHub 에서 받으면 되기 때문이다.
+    """
     root = Path(config.APK_DIR)
     items: list[dict] = []
+    base = _public_base_url(request)
     try:
         folders = [p for p in root.iterdir() if p.is_dir()]
     except OSError:
-        return items
-    base = _public_base_url(request)
+        folders = []
+    listed: set[str] = set()
     for folder in folders:
         app_id = folder.name
         if not APK_ID_PATTERN.match(app_id):
@@ -3004,26 +3058,15 @@ def _list_app_apks(request: Optional[Request]) -> list[dict]:
         meta = _read_apk_latest(app_id)
         if not meta:
             continue
-        updated_at = str(meta.get("updated_at") or "")
-        size_bytes = int(meta.get("size_bytes") or 0)
-        items.append(
-            {
-                "app_id": app_id,
-                "display_name": APP_DISPLAY_NAMES.get(app_id, app_id),
-                "description": APP_DESCRIPTIONS.get(app_id, ""),
-                "version_code": int(meta.get("version_code") or 0),
-                "version_name": str(meta.get("version_name") or ""),
-                "file_name": str(meta.get("file_name") or ""),
-                "sha256": str(meta.get("sha256") or ""),
-                "size_bytes": size_bytes,
-                "size_text": apps_page.format_size(size_bytes),
-                "updated_at": updated_at,
-                "updated_at_text": local_str(updated_at, "%Y-%m-%d %H:%M") if updated_at else "",
-                "release_notes": str(meta.get("release_notes") or ""),
-                "download_url": f"{base}/api/apps/{app_id}/download",
-                "available": _app_apk_available(folder, meta, app_id),
-            }
-        )
+        items.append(_app_apk_item(app_id, meta, folder, base))
+        listed.add(app_id)
+    for app_id, entry in _github_manifest_apps().items():
+        if app_id in listed or not APK_ID_PATTERN.match(str(app_id)):
+            continue
+        meta = _github_apk_meta(app_id)
+        if not meta:
+            continue
+        items.append(_app_apk_item(app_id, meta, root / app_id, base))
     items.sort(key=lambda item: _app_sort_key(item["app_id"]))
     return items
 
@@ -3039,13 +3082,13 @@ def app_apk_list(request: Request):
 @apps.get("/{app_id}/download")
 def app_apk_download(app_id: str):
     """최신 APK 파일 스트리밍."""
-    meta = _read_apk_latest(app_id)
+    meta = _apk_meta(app_id)
     if meta is None:
         raise HTTPException(status_code=404, detail="등록된 APK가 없습니다.")
     file_name = str(meta.get("file_name") or "")
-    if not file_name or "/" in file_name or "\\" in file_name or ".." in file_name:
+    if file_name and ("/" in file_name or "\\" in file_name or ".." in file_name):
         raise HTTPException(status_code=404, detail="APK 파일 정보가 올바르지 않습니다.")
-    path = _app_apk_dir(app_id) / file_name
+    path = _app_apk_dir(app_id) / file_name if file_name else _app_apk_dir(app_id) / ""
     if not path.is_file():
         # 이 서버에 APK 본체가 없다 — GitHub Release(주 서버가 죽어도 됨)로 넘기고,
         # 큰 APK 를 조각으로 올려 두었으면 이어 붙여 그대로 흘려보낸다.

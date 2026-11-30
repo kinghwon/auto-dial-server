@@ -434,6 +434,46 @@ def test_apk_download_404_when_no_local_and_no_fallback(client):
     assert response.status_code == 404
 
 
+def test_cold_start_without_latest_json_uses_github_manifest(client, monkeypatch):
+    """예비 서버가 막 깨어나 동기화 전(latest.json 없음)이어도 GitHub 목록으로 앱·버전·다운로드가 보인다."""
+    _use_github(monkeypatch)
+    manifest = {
+        "auto-touch": {
+            "version_name": "1.0.17",
+            "version_code": 18,
+            "asset_names": ["auto-touch.apk"],
+            "sha256": "27626bc5",
+            "size_bytes": 5054701,
+            "updated_at": "2026-11-29T08:59:03+09:00",
+        },
+        "video-downloader": {
+            "version_name": "1.0.0",
+            "version_code": 1,
+            "asset_names": ["video-downloader.apk.part1", "video-downloader.apk.part2"],
+            "sha256": "67eedd27",
+            "size_bytes": 102620110,
+            "updated_at": "2026-11-27T09:21:09+09:00",
+        },
+    }
+    monkeypatch.setattr(main_module, "_github_manifest_apps", lambda force=False: manifest)
+    assert not (Path(config.APK_DIR) / "auto-touch").exists()  # 동기화 전
+
+    body = client.get("/api/apps").json()
+    listed = {item["app_id"]: item for item in body["apps"]}
+    assert set(listed) == {"auto-touch", "video-downloader"}
+    assert listed["auto-touch"]["version_name"] == "1.0.17"
+    assert listed["auto-touch"]["available"] is True
+
+    latest = client.get("/api/apps/auto-touch/latest")
+    assert latest.status_code == 200
+    assert latest.json()["version_code"] == 18
+    assert latest.json()["download_url"].endswith("/api/apps/auto-touch/download")
+
+    download = client.get("/api/apps/auto-touch/download", follow_redirects=False)
+    assert download.status_code == 307
+    assert download.headers["location"] == "https://github.com/o/r/releases/download/apps-latest/auto-touch.apk"
+
+
 # --------------------------------------------------------------------------
 # 7. 문자 첨부(media/) 동기화 — 예비 서버에서도 사진을 볼 수 있다
 # --------------------------------------------------------------------------
