@@ -286,6 +286,14 @@ def test_code_is_not_taken_from_receipt_amount():
     assert gmail_otp.analyze_text("카드 안내", "카드 1234 5678 9012 3456") is None
 
 
+def test_codes_that_look_like_years_or_dates_are_kept():
+    """4·6자리 코드가 연도·날짜처럼 보여도 인증번호 자리면 살린다(오탐보다 누락이 더 나쁘다)."""
+    assert gmail_otp.analyze_text("인증번호", "인증번호 2026 를 입력하세요")["code"] == "2026"
+    assert gmail_otp.analyze_text("인증번호", "인증번호는 261130 입니다")["code"] == "261130"
+    # 뒤에 날짜 단위가 붙으면 날짜다
+    assert gmail_otp.analyze_text("인증번호", "인증번호 2026년 까지 유효") is None
+
+
 def test_otp_keyword_without_code_is_not_sent():
     assert gmail_otp.analyze_text("인증번호 안내", "인증번호를 요청하지 않으셨다면 이 메일을 무시하세요.") is None
     assert gmail_otp.analyze_text("뉴스레터", "2026년 11월 30일 이벤트 소식입니다.") is None

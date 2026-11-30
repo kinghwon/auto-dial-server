@@ -308,15 +308,14 @@ def _code_ok(text: str, match: re.Match[str]) -> bool:
     if _touching_longer_number(text, start, end):
         return False
     if value.isdigit():
-        if len(value) == 4 and 1900 <= int(value) <= 2100:
-            return False
         # 카드·전화번호처럼 4자리씩 띄어 쓴 묶음의 일부면 코드가 아니다
         if len(value) in (3, 4) and (
             re.search(r"\d[\s-]$", text[max(0, start - 6):start])
             or re.match(r"[\s-]\d{2,4}(?![\d])", text[end:end + 6])
         ):
             return False
-        if _looks_like_date(value):
+        # 8자리 날짜(YYYYMMDD)만 날짜로 배제한다. 4·6자리는 진짜 코드일 수 있어 살린다.
+        if len(value) == 8 and _looks_like_date(value):
             return False
         if _DATE_UNIT_RE.match(text[end:end + 6]):
             return False
