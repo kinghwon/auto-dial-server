@@ -211,3 +211,28 @@ def test_coupon_sync_dir_is_separate_from_other_data(isolate):
     saved = json.loads((root / "coupons" / "9f3c1a77b210aaaa.json").read_text(encoding="utf-8"))
     assert saved["updated_at"] == 1_790_000_000_000
     assert saved["deleted"] is False
+
+
+def test_trashed_state_is_stored_and_returned(client: TestClient):
+    """v1.0.2 — 휴지통 시각(trashed_at)이 여러 기기 사이에 그대로 오간다."""
+    trashed = coupon(trashed_at=1_790_400_000_000, updated_at=1_790_400_000_000)
+    body = client.post(
+        "/api/coupon-sync/sync", json={"since": 0, "push": [trashed], "deletes": []}
+    ).json()
+    assert body["coupons"][0]["trashed_at"] == 1_790_400_000_000
+
+    # 다른 기기가 받아 간다(휴지통 상태 그대로)
+    other = client.post("/api/coupon-sync/sync", json={"since": 0, "push": []}).json()
+    assert other["coupons"][0]["trashed_at"] == 1_790_400_000_000
+
+    status = client.get("/api/coupon-sync/status").json()
+    assert status["count"] == 1
+    assert status["trashed"] == 1
+
+
+def test_old_payload_without_trashed_at_defaults_to_zero(client: TestClient):
+    """예전 앱이 보낸 본문(trashed_at 없음)은 휴지통 아님(0)으로 읽는다 — 하위 호환."""
+    body = client.post(
+        "/api/coupon-sync/sync", json={"since": 0, "push": [coupon()], "deletes": []}
+    ).json()
+    assert body["coupons"][0]["trashed_at"] == 0

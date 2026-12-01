@@ -15,7 +15,7 @@
      "expiry": "2026-12-31", "status": "unused|used",
      "created_at": 1790000000000, "used_at": 0, "used_place": "", "used_memo": "",
      "barcode": "1234567890123", "source": "gallery",
-     "updated_at": 1790000000000, "deleted": false,
+     "updated_at": 1790000000000, "trashed_at": 0, "deleted": false,
      "device_name": "SM-S916N", "server_updated_at": "2026-12-01T06:10:00+09:00",
      "has_image": true}
 
@@ -73,6 +73,7 @@ FIELDS = (
     "barcode",
     "source",
     "updated_at",
+    "trashed_at",
     "deleted",
     "device_name",
     "server_updated_at",
@@ -151,6 +152,8 @@ def _clean_record(payload: dict, *, device_name: str = "") -> Optional[dict]:
         "barcode": barcode,
         "source": _clean_str(payload.get("source"), 20) or "manual",
         "updated_at": max(0, _as_int(payload.get("updated_at"), 0)),
+        # v1.0.2 — 휴지통에 버린 시각(0 이면 휴지통 아님). 예전 앱은 보내지 않는다.
+        "trashed_at": max(0, _as_int(payload.get("trashed_at"), 0)),
         "deleted": bool(payload.get("deleted", False)),
         "device_name": _clean_str(payload.get("device_name") or device_name, 60),
     }
@@ -252,6 +255,7 @@ def delete_coupon(coupon_id: str, *, device_name: str = "", updated_at: int = 0)
                 "used_memo": "",
                 "barcode": "",
                 "source": "manual",
+                "trashed_at": 0,
                 "device_name": _clean_str(device_name, 60),
             }
         incoming = max(0, _as_int(updated_at, 0)) or now_ms()
@@ -307,6 +311,7 @@ def status() -> dict:
     """동기화 상태(쿠폰 수·사진 수·마지막 변경 시각)."""
     coupons = list_coupons(include_deleted=True)
     alive = [item for item in coupons if not item.get("deleted")]
+    trashed = [item for item in alive if _as_int(item.get("trashed_at"), 0) > 0]
     last = max([_as_int(item.get("updated_at"), 0) for item in coupons] or [0])
     images = 0
     folder = images_dir()
@@ -319,6 +324,7 @@ def status() -> dict:
         "ok": True,
         "dir": str(_root()),
         "count": len(alive),
+        "trashed": len(trashed),
         "deleted": len(coupons) - len(alive),
         "images": images,
         "last_updated_at": last,
