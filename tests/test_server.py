@@ -3559,9 +3559,10 @@ def test_archive_and_logs_require_api_key(client, monkeypatch):
 # 24. 실행 종료일(end_date) — 검증 · 자동 종료 · 복사/수정 보존
 # --------------------------------------------------------------------------
 def test_end_date_created_and_returned(client):
-    schedule = make_schedule(client, start_at="2026-11-23T09:00", recurrence="daily", end_date="2026-11-30")
-    assert schedule["end_date"] == "2026-11-30"
-    assert schedule["end_date_text"] == "2026-11-30"
+    # 종료일은 '오늘'과 비교하므로 날짜가 지나도 깨지지 않게 먼 미래 날짜를 쓴다.
+    schedule = make_schedule(client, start_at="2026-11-23T09:00", recurrence="daily", end_date="2099-12-31")
+    assert schedule["end_date"] == "2099-12-31"
+    assert schedule["end_date_text"] == "2099-12-31"
     assert schedule["end_date_expired"] is False
 
     # 종료일을 비우면(기본) 종료일 없이 반복한다.
@@ -3975,7 +3976,7 @@ def test_global_stats_separates_sent_calls_and_sms(client):
 
 
 # --------------------------------------------------------------------------
-# 앱 APK 배포(자동 터치 업데이트)
+# 앱 APK 배포(자동 매크로 업데이트)
 # --------------------------------------------------------------------------
 APK_BYTES = b"PK\x03\x04" + bytes(range(256)) * 40
 
@@ -4105,7 +4106,7 @@ def test_app_apk_list_shows_all_uploaded_apps(client):
 
     body = client.get("/api/apps").json()
     assert body["count"] == 2
-    # 자동 발신이 먼저, 자동 터치가 다음(정해진 표시 순서)
+    # 자동 발신이 먼저, 자동 매크로가 다음(정해진 표시 순서)
     assert [app["app_id"] for app in body["apps"]] == ["auto-dialer", "auto-touch"]
 
     dialer = body["apps"][0]
@@ -4121,6 +4122,22 @@ def test_app_apk_list_shows_all_uploaded_apps(client):
     assert dialer["download_url"].endswith("/api/apps/auto-dialer/download")
     assert len(dialer["sha256"]) == 64
     assert body["apps"][1]["version_name"] == "1.0.7"
+    assert body["apps"][1]["display_name"] == "자동 매크로"
+    assert body["apps"][1]["description"]
+
+
+def test_app_apk_list_registers_video_downloader(client):
+    """동영상 다운로더도 표시 이름·설명·순서에 등록되어 있어야 한다."""
+    assert _upload_app(client, "auto-touch", 8, "1.0.7").status_code == 200
+    assert _upload_app(client, "video-downloader", 2, "1.0.1").status_code == 200
+    assert _upload_app(client, "cctv", 10, "1.0.10").status_code == 200
+
+    body = client.get("/api/apps").json()
+    assert [app["app_id"] for app in body["apps"]] == ["auto-touch", "video-downloader", "cctv"]
+    downloader = body["apps"][1]
+    assert downloader["display_name"] == "동영상 다운로더"
+    assert downloader["description"]
+    assert "동영상 다운로더" in client.get("/apps").text
 
 
 def test_app_apk_list_marks_missing_file_unavailable(client):
@@ -4157,14 +4174,15 @@ def test_apps_page_html_lists_apps_with_download_links(client):
     assert resp.headers["content-type"].startswith("text/html")
     html = resp.text
     assert "앱 다운로드" in html
-    assert "자동 발신" in html and "자동 터치" in html
+    assert "자동 발신" in html and "자동 매크로" in html
+    assert "자동 터치" not in html
     assert "v1.3.9" in html and "v1.0.7" in html
     assert "서버 자동 업데이트" in html
     assert "/api/apps/auto-dialer/download" in html
     assert "/api/apps/auto-touch/download" in html
     assert "⬇️ APK 다운로드" in html
     # 자동 발신 카드가 먼저 나온다
-    assert html.index("자동 발신") < html.index("자동 터치")
+    assert html.index("자동 발신") < html.index("자동 매크로")
 
 
 def test_apps_page_html_empty_state(client):
@@ -4191,7 +4209,7 @@ def test_app_apk_invalid_app_id_is_rejected(client):
 
 
 # --------------------------------------------------------------------------
-# 자동 터치 매크로 백업 API (/api/apps/auto-touch/macros)
+# 자동 매크로 매크로 백업 API (/api/apps/auto-touch/macros)
 # --------------------------------------------------------------------------
 def _macro(name="로그인", steps=2, macro_id="m-1"):
     actions = [

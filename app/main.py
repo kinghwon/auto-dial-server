@@ -2779,7 +2779,7 @@ def manual_tick(conn: sqlite3.Connection = Depends(get_conn)):
 
 
 # --------------------------------------------------------------------------
-# 앱 APK 배포(자동 터치 등): /data/apks/{app_id}/latest.json + APK 파일
+# 앱 APK 배포(자동 매크로 등): /data/apks/{app_id}/latest.json + APK 파일
 #
 # · 조회(latest/download)는 인증 없이 공개한다 — 폰 앱이 업데이트를 확인하려면
 #   키 없이도 받아야 하고, APK 자체는 비밀 정보가 아니다.
@@ -2856,18 +2856,20 @@ def app_apk_latest(app_id: str, request: Request):
 # 앱 표시 이름·설명(모르는 앱은 app_id 를 그대로 보여 준다)
 APP_DISPLAY_NAMES = {
     "auto-dialer": "자동 발신",
-    "auto-touch": "자동 터치",
+    "auto-touch": "자동 매크로",
+    "video-downloader": "동영상 다운로더",
     "cctv": "초경량 CCTV",
     "coupon": "쿠폰 관리",
 }
 APP_DESCRIPTIONS = {
     "auto-dialer": "서버가 예약한 전화·문자를 이 폰에서 자동으로 실행합니다.",
     "auto-touch": "화면 터치를 기록해 반복 실행하는 매크로 앱입니다.",
+    "video-downloader": "유튜브·SNS·웹 영상을 보지 않고 폰에 바로 내려받습니다.",
     "cctv": "안드로이드 4.4 폰을 CCTV 카메라로 만들어 서버를 통해 밖에서 봅니다.",
     "coupon": "기프티콘·상품권 사진을 등록해 유효기간을 관리하고, 7일 전부터 만료를 알려 줍니다.",
 }
 # 목록에서 먼저 보여 줄 순서(그 밖의 앱은 app_id 알파벳순으로 뒤에 붙는다)
-APP_LIST_ORDER = ("auto-dialer", "auto-touch", "cctv", "coupon")
+APP_LIST_ORDER = ("auto-dialer", "auto-touch", "video-downloader", "cctv", "coupon")
 
 
 def _fallback_apk_url(app_id: str) -> str:
@@ -3226,7 +3228,7 @@ async def upload_app_apk(
 
 
 # --------------------------------------------------------------------------
-# '자동 터치' 매크로 백업: /data/macro_backups/auto-touch/backups.json
+# '자동 매크로' 앱의 매크로 백업: /data/macro_backups/auto-touch/backups.json
 #
 # · 폰 앱이 키 없이 저장·불러오기·삭제를 하므로 공개한다(자동 발신 DB 와 완전히 분리된 파일).
 # --------------------------------------------------------------------------
