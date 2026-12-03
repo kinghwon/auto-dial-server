@@ -48,6 +48,8 @@ MAX_APK_BYTES = int(os.getenv("MAX_APK_BYTES", str(300 * 1024 * 1024)))
 
 # 초경량 CCTV: 비밀번호·카메라 토큰·세션 키를 보관하는 설정 파일
 CCTV_CONFIG_PATH = Path(os.getenv("CCTV_CONFIG_PATH") or (DATA_DIR / "cctv_config.json"))
+# 전 앱 공용 진단 로그 — 앱별·기기별 파일로 저장한다(`/api/apps/<app_id>/logs`).
+APP_LOG_DIR = Path(os.getenv("APP_LOG_DIR") or (DATA_DIR / "app_logs"))
 # 뷰어가 이 시간(초) 안에 프레임을 요청한 적이 있어야 폰에 전송을 요청한다
 CCTV_VIEWER_ACTIVE_SEC = int(os.getenv("CCTV_VIEWER_ACTIVE_SEC", "10"))
 # 뷰어 로그인 세션 유지 시간(시간)

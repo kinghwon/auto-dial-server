@@ -32,7 +32,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import apps_page, cctv, config, coupon_sync, db, github_release, gmail_otp, macro_store, scheduler, settings_store, sync
+from . import apps_page, app_logs, cctv, config, coupon_sync, db, github_release, gmail_otp, macro_store, scheduler, settings_store, sync
 from .db import json_list
 from .models import (
     ArchiveRestore,
@@ -3374,6 +3374,7 @@ def coupon_settings_delete(backup_id: str):
 
 
 app.include_router(cctv.router)
+app.include_router(app_logs.router)
 app.include_router(coupon_sync.router)
 app.include_router(apps)
 app.include_router(sync.router)

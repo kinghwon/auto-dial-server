@@ -35,7 +35,7 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
-from . import cctv_page, config, settings_store
+from . import app_logs, cctv_page, config, settings_store
 
 logger = logging.getLogger("auto-dialer.cctv")
 
@@ -398,10 +398,11 @@ def _append_logs(
     source: str = "",
     device_key: str = "",
 ) -> int:
-    """폰이 보낸 로그 줄을 메모리에 쌓는다(최근 LOG_MAX_LINES 개만 유지).
+    """폰이 보낸 로그 줄을 메모리와 **전 앱 공용 로그 저장소**에 함께 남긴다.
 
-    디스크에는 아무것도 쓰지 않는다. 각 항목은 서버가 받은 시각과 함께 남겨
-    스택트레이스가 여러 줄이어도 한 덩어리로 읽을 수 있게 한다.
+    메모리에는 최근 LOG_MAX_LINES 줄만 두고(웹 뷰어가 바로 봄),
+    공용 저장소(`app_logs`)에는 앱별·기기별 파일로 최근 500줄을 남겨
+    서버를 다시 켜도 분석할 수 있게 한다.
     """
     if not isinstance(lines, list):
         return 0
@@ -427,6 +428,10 @@ def _append_logs(
             accepted += 1
         if len(_state.logs) > LOG_MAX_LINES:
             del _state.logs[: len(_state.logs) - LOG_MAX_LINES]
+    try:
+        app_logs.record("cctv", device_key, device, version, lines, source or "camera")
+    except Exception as exc:   # 로그 저장 실패가 카메라 동작을 막지 않게
+        logger.warning("CCTV 로그를 공용 저장소에 남기지 못했습니다: %s", exc)
     return accepted
 
 
@@ -1528,11 +1533,41 @@ async def cctv_camera_logs(
     x_cctv_device_id: Optional[str] = Header(default=None, alias="X-CCTV-Device-Id"),
     x_cctv_device_name: Optional[str] = Header(default=None, alias="X-CCTV-Device-Name"),
 ):
-    """폰이 진단 로그(오류·스택트레이스)를 올린다.
+    """폰이 진단 로그(오류·스택트레이스)를 올린다(`X-CCTV-Token` 필요).
 
     본문은 {"logs": [...], "device_name": ..., "app_version": ...} 또는 줄 배열 그대로다.
-    메모리에 최근 LOG_MAX_LINES 줄만 남기고 디스크에는 저장하지 않는다.
+    메모리(최근 1000줄)와 공용 저장소(`/data/app_logs/cctv/<기기>.log`, 최근 500줄)에 함께 남긴다.
     """
+    return await _ingest_camera_logs(
+        request, x_cctv_token, legacy_token, x_cctv_device_id, x_cctv_device_name
+    )
+
+
+@router.post("/api/cctv/logs")
+async def cctv_device_logs(
+    request: Request,
+    x_cctv_token: Optional[str] = Header(default=None, alias="X-CCTV-Token"),
+    legacy_token: Optional[str] = Header(default=None, alias="CCTV_CAMERA_TOKEN"),
+    x_cctv_device_id: Optional[str] = Header(default=None, alias="X-CCTV-Device-Id"),
+    x_cctv_device_name: Optional[str] = Header(default=None, alias="X-CCTV-Device-Name"),
+):
+    """기기 로그 업로드 — `/api/cctv/camera/logs` 와 같은 일을 하는 짧은 주소.
+
+    인증은 기존 카메라 API(`/api/cctv/camera/frame`·`/heartbeat`)와 같은 `X-CCTV-Token` 이다.
+    """
+    return await _ingest_camera_logs(
+        request, x_cctv_token, legacy_token, x_cctv_device_id, x_cctv_device_name
+    )
+
+
+async def _ingest_camera_logs(
+    request: Request,
+    x_cctv_token: Optional[str],
+    legacy_token: Optional[str],
+    x_cctv_device_id: Optional[str],
+    x_cctv_device_name: Optional[str],
+):
+    """카메라 토큰을 확인하고 로그를 받아 저장한다(두 주소가 함께 쓴다)."""
     require_camera(x_cctv_token, legacy_token)
     try:
         body = await request.json()
@@ -1548,6 +1583,8 @@ async def cctv_camera_logs(
         lines = body.get("logs", body.get("lines"))
         if lines is None:
             lines = []
+        if isinstance(lines, str):
+            lines = [line for line in lines.splitlines() if line.strip()]
         if not isinstance(lines, list):
             raise HTTPException(status_code=400, detail="logs 는 줄 배열이어야 합니다.")
         device = str(body.get("device_name") or x_cctv_device_name or "")
@@ -1567,7 +1604,11 @@ async def cctv_camera_logs(
 
 @router.get("/api/cctv/logs")
 def cctv_logs(request: Request, limit: int = LOG_MAX_LINES, device: Optional[str] = None):
-    """뷰어 로그인 상태에서 진단 로그를 읽는다(옛것 → 새것 순). device 로 거를 수 있다."""
+    """뷰어 로그인 상태에서 진단 로그를 읽는다(옛것 → 새것 순). device 로 거를 수 있다.
+
+    함께 돌려주는 `stored_devices` 는 **공용 로그 저장소**에 파일로 남은 기기별 로그 현황이다
+    (서버를 다시 켜도 남는다). 기기별 파일 내용은 `/api/apps/cctv/logs?device=…` 로 읽는다.
+    """
     require_viewer(request)
     limit = max(1, min(int(limit or LOG_MAX_LINES), LOG_MAX_LINES))
     wanted = normalize_device_key(device) if device else ""
@@ -1576,6 +1617,10 @@ def cctv_logs(request: Request, limit: int = LOG_MAX_LINES, device: Optional[str
         if wanted:
             items = [item for item in items if item.get("device_key") == wanted]
         logs = list(items[-limit:])
+    try:
+        stored = app_logs.list_devices("cctv")
+    except Exception:
+        stored = []
     return {
         "ok": True,
         "count": len(logs),
@@ -1584,6 +1629,7 @@ def cctv_logs(request: Request, limit: int = LOG_MAX_LINES, device: Optional[str
         "device": wanted or None,
         "server_time": time.strftime("%Y-%m-%d %H:%M:%S"),
         "logs": logs,
+        "stored_devices": stored,
     }
 
 

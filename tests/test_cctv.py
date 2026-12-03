@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from app import cctv, config, db, settings_store
+from app import app_logs, cctv, config, db, settings_store
 from app.main import app
 
 JPEG = b"\xff\xd8\xff\xe0" + b"0" * 64 + b"\xff\xd9"
@@ -24,12 +24,15 @@ def isolate_cctv(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "SCHEDULER_ENABLED", False)
     monkeypatch.setattr(config, "API_KEY", "")
     monkeypatch.setattr(config, "CCTV_CONFIG_PATH", tmp_path / "cctv_config.json")
+    monkeypatch.setattr(config, "APP_LOG_DIR", tmp_path / "app_logs")
     monkeypatch.setattr(config, "CCTV_SETTINGS_BACKUP_DIR", tmp_path / "cctv_settings_backups")
     monkeypatch.setattr(config, "CCTV_VIEWER_ACTIVE_SEC", 10)
     cctv.reset_state()
+    app_logs.reset_state()
     db.init_db()
     yield
     cctv.reset_state()
+    app_logs.reset_state()
 
 
 @pytest.fixture()
@@ -590,8 +593,11 @@ def test_heartbeat_carries_logs(client):
 def test_camera_logs_validate_payload_and_trim(client):
     cctv.load_config()
     assert client.post("/api/cctv/camera/logs", json=["a", "b"], headers=_camera_headers()).json()["received"] == 2
-    bad = client.post("/api/cctv/camera/logs", json={"logs": "한 줄"}, headers=_camera_headers())
-    assert bad.status_code == 400
+    # v1.0.15: 한 덩어리 문자열도 받아 줄 단위로 나눈다(공용 `/api/apps/<앱>/logs` 와 같은 규칙).
+    text = client.post("/api/cctv/camera/logs", json={"logs": "한 줄"}, headers=_camera_headers())
+    assert text.status_code == 200
+    assert text.json()["received"] == 1
+    assert client.post("/api/cctv/camera/logs", json={"logs": 3}, headers=_camera_headers()).status_code == 400
     empty = client.post("/api/cctv/camera/logs", json={}, headers=_camera_headers())
     assert empty.status_code == 200
     long_line = "x" * 5000
@@ -599,7 +605,7 @@ def test_camera_logs_validate_payload_and_trim(client):
     _password_from_config()
     _login(client)
     logs = client.get("/api/cctv/logs").json()["logs"]
-    assert len(logs) == 3  # 빈 줄은 버린다
+    assert len(logs) == 4  # 빈 줄은 버린다
     assert len(logs[-1]["line"]) < 5000
     assert logs[-1]["line"].endswith("(잘림)")
 
