@@ -121,6 +121,21 @@ APK 본체는 동기화하지 않으므로, 예비 서버의 `/api/apps/{app}/do
 * 비밀 값은 담지 않습니다(쿠폰 이름·유효기간·사용 기록·바코드 번호뿐). 앱은 키 없이 호출합니다.
 * 예비 서버(Render)에서도 같은 API 가 돌고, `coupon_sync/` 는 `/api/sync/export` 에도 담겨 사본이 복원됩니다(더 새로운 쪽 우선).
 
+## 3-8. 앱 로그 서버 저장 API (`app/app_logs.py`)
+
+모든 앱(초경량 CCTV·자동 매크로·쿠폰 관리 등)이 **최근 진단 로그를 서버에 남기는** 공용 API 입니다.
+공용 안드로이드 모듈(`projects/shared-android` `LogUploader`)이 이 주소로 올립니다.
+
+| 엔드포인트 | 하는 일 |
+|---|---|
+| `POST /api/apps/{app_id}/logs` | 앱이 최근 로그를 올린다(`device_id`, `device_name`, `app_version`, `source`, `logs` — 줄 배열 또는 문자열) |
+| `GET /api/apps/{app_id}/logs?device=&limit=&format=json\|text` | 저장된 로그를 읽는다(뷰어 로그인 또는 `X-API-Key`) |
+
+* 저장 위치: `{DATA_DIR}/app_logs/<app_id>/<기기키>.log` — **앱별·기기별 파일 하나**, 최근 **500줄/200KB**(오래된 것부터 버린다). 서버를 다시 켜도 남는다.
+* 제한: 앱 하나에 기기 20대(가장 오래 안 쓴 기기부터 삭제), 한 요청 200줄, 한 줄 4,000자, 앱 ID는 `^[a-z0-9][a-z0-9._-]{0,63}$`.
+* 옛 CCTV 주소 `POST /api/cctv/camera/logs`·`POST /api/cctv/logs`(`X-CCTV-Token`)도 같은 저장소에 쌓이고, `GET /api/cctv/logs` 는 메모리 로그와 함께 `stored_devices` 목록을 돌려준다.
+* 자동 발신 DB·매크로 백업·CCTV 녹화/설정과 **완전히 분리된 폴더**다.
+
 ## 4. 배포 절차
 
 ### 4-1. 코드 수정 → GitHub → 주 서버(오라클)
