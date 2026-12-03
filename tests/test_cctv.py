@@ -109,6 +109,58 @@ def test_viewer_shows_device_tabs_and_grid(client):
     assert "device=" in html
 
 
+def test_viewer_surfaces_errors_instead_of_hanging(client):
+    """화면 스크립트가 멈췄을 때 '연결 확인 중'에서 조용히 끝나지 않고 원인을 보여 준다.
+
+    2026-12-04: `deleteRecording()` 의 confirm 문자열에 파이썬 이스케이프가 한 번만 되어
+    HTML 에 실제 줄바꿈이 들어갔고, 그래서 스크립트 전체가 구문 오류로 죽어
+    `● 연결 확인 중` 에서 영원히 멈췄다. 다시는 조용히 멈추지 않게 한다.
+    """
+    _password_from_config()
+    _login(client)
+    html = client.get("/cctv").text
+    # 구문 오류를 만든 문자열은 이제 한 줄이다(작은따옴표 문자열 안에 실제 줄바꿈 금지).
+    for line in html.split("\n"):
+        if "지울까요" in line or "되돌릴 수 없습니다" in line:
+            assert line.count("'") % 2 == 0, line
+    assert "window.onerror" in html          # 런타임 오류를 화면에 띄운다
+    assert "showProblem" in html
+    assert 'id="errBar"' in html            # 오류 문구 자리
+    assert 'id="bootMsg"' in html           # 스크립트가 아예 못 도는 경우 안내
+    assert "__cctvReady" in html
+    assert "<noscript>" in html              # JavaScript 가 꺼진 브라우저 안내
+    # 옛 브라우저에서도 돌도록 fetch/Promise 에 기대지 않는다(XHR + 콜백).
+    assert "fetch(" not in html
+    assert "new Promise" not in html
+
+
+def test_viewer_matches_app_ui(client):
+    """웹 뷰어는 폰 앱과 같은 밝은 카드 UI·같은 버튼 이름을 쓴다(2026-12-04 개편).
+
+    폰 앱(`projects/cctv-app`)과 헷갈리지 않게 다크 테마를 걷어냈다.
+    """
+    _password_from_config()
+    _login(client)
+    html = client.get("/cctv").text
+    assert "color-scheme: light" in html
+    assert "#f5f7fa" in html                 # 앱과 같은 연회색 배경
+    assert "#2563eb" in html                 # 앱과 같은 파랑 강조색
+    assert "#dc2626" in html                 # 앱과 같은 중지(빨강)
+    # 촬영 시작/중지 · 전면/후면 · 플래시 · 전체 · 회전 · 다시 연결 · 스냅샷
+    assert 'id="btnShoot"' in html
+    assert "촬영 중지" in html and "촬영 시작" in html
+    assert "플래시" in html
+    assert "스냅샷" in html
+    assert "다시 연결" in html
+    # 저장한 영상 · 서버·보안 설정 접이식 카드
+    assert "저장한 영상" in html
+    assert "서버·보안 설정" in html
+    # 상태 1줄: 대기/촬영 · 연결됨/오프라인 · Nfps + 배터리
+    assert 'id="shootState"' in html
+    assert 'id="fpsState"' in html
+    assert 'id="battery"' in html
+
+
 def test_viewer_has_fps_selector(client):
     """웹 뷰어에서도 초당 프레임(1·2·3·5·8·10)을 고를 수 있다."""
     _password_from_config()
@@ -134,7 +186,7 @@ def test_viewer_reconnects_stream_when_tab_comes_back(client):
     assert "streamUrlFor" in html
     assert "frame_seq" in html            # 프레임이 멈춘 것을 상태로 확인
     assert 'id="btnCamera"' in html       # 전면/후면을 한 버튼에서 토글
-    assert "카메라: " in html
+    assert "전면" in html and "후면" in html
     assert 'id="btnFront"' not in html
 
 
@@ -316,6 +368,41 @@ def test_command_queue_is_delivered_once(client):
     assert first["commands"] == ["front", "flash_on", "quality_high"]
     second = client.post("/api/cctv/camera/heartbeat", json={}, headers=_camera_headers()).json()
     assert second["commands"] == []
+
+
+def test_viewer_can_pause_and_resume_the_live_stream(client):
+    """[촬영 중지]는 폰에 영상을 요청하지 않게 서버가 기억한다(뷰어 단위).
+
+    상태를 계속 조회해도 폰은 streaming_wanted=false 를 받아 데이터·배터리를 아낀다.
+    """
+    _password_from_config()
+    _login(client)
+    client.post("/api/cctv/camera/heartbeat", json={"device_name": "거실 폰"}, headers=_camera_headers())
+    assert client.get("/api/cctv/status").json()["viewer_paused"] is False
+
+    paused = client.post("/api/cctv/command", json={"command": "stream_off"})
+    assert paused.status_code == 200
+    assert paused.json()["viewer_paused"] is True
+    status = client.get("/api/cctv/status").json()
+    assert status["viewer_paused"] is True
+    assert status["streaming_wanted"] is False
+    # 상태를 다시 조회해도(뷰어가 보고 있어도) 폰에는 전송을 요청하지 않는다
+    beat = client.post("/api/cctv/camera/heartbeat", json={}, headers=_camera_headers()).json()
+    assert beat["streaming_wanted"] is False
+    # stream_on/off 는 폰에 보내는 명령이 아니다(대기열에 쌓이지 않는다)
+    assert beat["commands"] == []
+
+    resumed = client.post("/api/cctv/command", json={"command": "stream_on"})
+    assert resumed.status_code == 200
+    assert resumed.json()["viewer_paused"] is False
+    beat = client.post("/api/cctv/camera/heartbeat", json={}, headers=_camera_headers()).json()
+    assert beat["streaming_wanted"] is True
+
+
+def test_viewer_pause_needs_a_device(client):
+    _password_from_config()
+    _login(client)
+    assert client.post("/api/cctv/command", json={"command": "stream_off"}).status_code == 404
 
 
 def test_command_rejects_unknown(client):

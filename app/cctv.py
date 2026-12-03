@@ -238,6 +238,8 @@ class _Device:
         self.commands: list[str] = []
         self.viewer_last = 0.0
         self.viewer_streams = 0
+        # 뷰어가 '촬영 중지'(실시간 보기 정지)를 눌렀는지 — 폰에 영상을 요청하지 않는다.
+        self.viewer_paused = False
         self.frames_from_camera = 0
         # 폰이 알려 준 녹화 목록(구간)과 뷰어가 요청한 구간
         self.recordings: list[dict] = []
@@ -267,6 +269,7 @@ class _Device:
         self.commands = []
         self.viewer_last = 0.0
         self.viewer_streams = 0
+        self.viewer_paused = False
         self.frames_from_camera = 0
         self.recordings = []
         self.recordings_at = 0.0
@@ -367,9 +370,15 @@ def reset_state() -> None:
 
 
 def _viewer_active(device: _Device) -> bool:
-    """이 기기의 영상을 지금 뷰어가 보고 있는가."""
+    """이 기기의 영상을 지금 뷰어가 보고 있는가.
+
+    뷰어가 [촬영 중지](실시간 보기 정지)를 누른 기기는 상태를 조회해도
+    폰에 영상을 요청하지 않는다 — 폰의 데이터·배터리를 아낀다.
+    """
     window = float(getattr(config, "CCTV_VIEWER_ACTIVE_SEC", 10) or 10)
     with _state.lock:
+        if device.viewer_paused:
+            return False
         last = device.viewer_last
         streams = device.viewer_streams
     return streams > 0 or (_now() - last) <= window
@@ -811,6 +820,7 @@ def cctv_status(request: Request, device: Optional[str] = None):
             "device_count": 0,
             "camera_online": False,
             "streaming_wanted": False,
+            "viewer_paused": False,
             "viewer_streams": 0,
             "viewer_window_sec": float(getattr(config, "CCTV_VIEWER_ACTIVE_SEC", 10) or 10),
             "battery": None,
@@ -959,7 +969,11 @@ def _parse_fps_command(command: str, body: dict) -> Optional[str]:
 
 @router.post("/api/cctv/command")
 async def cctv_command(request: Request, device: Optional[str] = None):
-    """뷰어가 기기에 전/후면·플래시·화질·FPS 명령을 넣는다."""
+    """뷰어가 기기에 전/후면·플래시·화질·FPS 명령을 넣는다.
+
+    `stream_on`/`stream_off` 는 폰에 보내지 않고 서버가 뷰어별로 기억한다
+    (뷰어의 '촬영 시작/중지' — 폰이 영상을 보낼지 말지).
+    """
     require_viewer(request)
     try:
         body = await request.json()
@@ -967,6 +981,24 @@ async def cctv_command(request: Request, device: Optional[str] = None):
         body = {}
     body = body if isinstance(body, dict) else {}
     command = str(body.get("command") or "").strip().lower()
+    if command in ("stream_on", "stream_off"):
+        with _state.lock:
+            target = _state.pick(device or body.get("device"))
+            if target is None:
+                raise HTTPException(status_code=404, detail="등록된 기기가 없습니다.")
+            target.viewer_paused = command == "stream_off"
+            if not target.viewer_paused:
+                target.viewer_last = _now()
+            paused = target.viewer_paused
+            target_key = target.key
+        logger.info("CCTV 뷰어 실시간 보기 %s(%s)", "정지" if paused else "시작", target_key)
+        return {
+            "ok": True,
+            "command": command,
+            "device": target_key,
+            "viewer_paused": paused,
+            "queued": 0,
+        }
     if command == "fps" or command.startswith("fps_"):
         parsed = _parse_fps_command(command, body)
         if parsed is None:
@@ -1005,6 +1037,7 @@ def _device_summary(device: _Device) -> dict:
         "camera_online": device.online(),
         "online": device.online(),
         "streaming_wanted": _viewer_active(device),
+        "viewer_paused": device.viewer_paused,
         "viewer_streams": streams,
         "battery": camera.get("battery"),
         "charging": camera.get("charging"),
