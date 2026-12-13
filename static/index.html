@@ -2369,6 +2369,9 @@ async function loadSms() {
   try {
     const direction = state.smsDirection || "all";
     const [data, settings] = await Promise.all([api(`/api/sms?limit=100&direction=${encodeURIComponent(direction)}`), api("/api/settings")]);
+    // 기다리는 사이 필터가 바뀌었으면(5초 자동 갱신과 겹침) 이 응답은 버린다 —
+    // 다른 구분의 목록이 새 필터 화면에 덮어쓰이지 않게 한다.
+    if ((state.smsDirection || "all") !== direction) return;
     const forward = settings.telegram.sms_forward_enabled && settings.telegram.configured;
     $("smsFwdState").className = "badge " + (forward ? "b-ok" : "b-warn");
     $("smsFwdState").textContent = forward ? "텔레그램 전달 중" : "텔레그램 설정 필요";
