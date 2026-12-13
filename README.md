@@ -136,6 +136,29 @@ APK 본체는 동기화하지 않으므로, 예비 서버의 `/api/apps/{app}/do
 * 옛 CCTV 주소 `POST /api/cctv/camera/logs`·`POST /api/cctv/logs`(`X-CCTV-Token`)도 같은 저장소에 쌓이고, `GET /api/cctv/logs` 는 메모리 로그와 함께 `stored_devices` 목록을 돌려준다.
 * 자동 발신 DB·매크로 백업·CCTV 녹화/설정과 **완전히 분리된 폴더**다.
 
+## 3-9. 부재중 전화 텔레그램 알림 API (v1.4.0)
+
+`자동 발신` 앱이 **벨이 울렸지만 받지 않고 끊긴 전화**를 올리면 저장하고 텔레그램으로 알립니다.
+접근성 서비스 없이 폰의 `PHONE_STATE` 방송 + 최근 통화 기록으로 판정합니다.
+
+| 엔드포인트 | 하는 일 |
+|---|---|
+| `POST /api/devices/missed-call` | 부재중 한 건 보고 `{device_id, caller_number, caller_name?, ring_seconds, ringing_at?/ringing_ts?, receiver_number?, status?}`. 응답 `{ok, id, duplicate, telegram_status, missed}` |
+| `GET /api/devices/missed-calls?limit=50&device_id=` | 최근 부재중 목록(최신순) |
+
+* 저장: 기존 DB(`autodialer.db`)의 **`missed_calls`** 테이블(기기·수신번호·발신번호·이름·벨 시간·시각·텔레그램 상태).
+* 텔레그램(설정이 켜져 있을 때):
+```
+📞 [부재중 전화] {기기명} ({수신번호})
+• 발신번호: {발신번호} ({이름})
+• 시각: {YYYY-MM-DD HH:MM:SS}
+• 상태: 벨 울림 미응답 (약 {N}초)
+```
+* 설정: `missed_call_forward_enabled`(기본 `1`, 대시보드 **기기 관리 → 원격 기기 제어 설정 → 부재중 전화 알림**). `heartbeat`·`tasks/poll` 의 `config` 블록으로 폰에도 내려가 앱이 스스로 끕니다.
+* **중복 방지**: 같은 기기·같은 번호의 보고가 **60초 안**에 다시 오면 새 행을 만들지 않고 기존 행을 돌려준다(앱 재시도·예비 서버 재전송 대비). 알림도 한 번만 간다.
+* 앱 로그·기기 등록과 마찬가지로 `SERVER_API_KEY` 가 비어 있으면 인증 없이 열린다.
+* 자동 발신 **앱 설정 백업**(공통 표준 7번): `GET|POST|DELETE /api/apps/auto-dialer/settings-backups` — `/data/auto_dialer_settings_backups/auto-dialer/<id>.json`.
+
 ## 4. 배포 절차
 
 ### 4-1. 코드 수정 → GitHub → 주 서버(오라클)
