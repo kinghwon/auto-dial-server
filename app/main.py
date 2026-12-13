@@ -2162,12 +2162,13 @@ MISSED_CALL_DEDUPE_SEC = 60
 
 
 def missed_call_dict(row: sqlite3.Row) -> dict:
-    """부재중 전화 한 건을 화면·앱이 읽기 좋은 모양으로 바꾼다."""
+    """부재중 전화 한 건을 화면·앱이 읽기 좋은 모양으로 바꾼다(발신번호는 하이픈 표기)."""
+    caller_number = row["caller_number"] or ""
     return {
         "id": row["id"],
         "device_id": row["device_id"],
         "receiver_number": row["receiver_number"] or "",
-        "caller_number": row["caller_number"] or "",
+        "caller_number": format_phone(caller_number) or caller_number,
         "caller_name": row["caller_name"] or "",
         "ring_seconds": int(row["ring_seconds"] or 0),
         "ringing_at": row["ringing_at"],

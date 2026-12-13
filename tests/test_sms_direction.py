@@ -340,6 +340,28 @@ def test_outbound_message_delete_and_restore(client, monkeypatch):
     assert client.get("/api/sms", params={"direction": "outbound"}).json()["total"] == 1
 
 
+def test_old_missed_call_rows_are_shown_with_hyphens(client, monkeypatch):
+    """예전에 하이픈 없이 저장된 부재중 기록도 목록에서는 하이픈 표기로 보인다."""
+    _prepare_telegram(client)
+    _capture_telegram(monkeypatch)
+    _register_device(client)
+
+    conn = db.connect()
+    try:
+        conn.execute(
+            """INSERT INTO missed_calls(device_id, receiver_number, caller_number, caller_name,
+                                        ring_seconds, ringing_at, status, created_at, telegram_status)
+               VALUES ('010-5656-3939', '010-5656-3939', '01056563939', '', 6,
+                       '2026-12-13T09:57:16+09:00', 'missed', '2026-12-13T09:57:16+09:00', 'sent')"""
+        )
+    finally:
+        conn.close()
+
+    listing = client.get("/api/devices/missed-calls").json()
+    assert listing["count"] == 1
+    assert listing["missed_calls"][0]["caller_number"] == "010-5656-3939"
+
+
 def test_stats_count_only_received_messages(client, monkeypatch):
     _prepare_telegram(client)
     _capture_telegram(monkeypatch)
