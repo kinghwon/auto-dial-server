@@ -56,6 +56,109 @@ def format_task_alert(title: str, lines: list[str]) -> str:
     return "\n".join([f"🔔 {title}", *lines])
 
 
+def format_missed_call(
+    device_id: str,
+    device_name: str | None,
+    receiver_number: str,
+    caller_number: str,
+    caller_name: str,
+    ringing_at: str | None,
+    ring_seconds: int,
+) -> str:
+    """부재중 전화를 텔레그램 메시지로 만든다(v1.4.0).
+
+    형식(사용자와 확정):
+        📞 [부재중 전화] {기기명} ({수신번호})
+        • 발신번호: {발신번호} ({이름})
+        • 시각: {YYYY-MM-DD HH:MM:SS}
+        • 상태: 벨 울림 미응답 (약 {N}초)
+
+    이름(연락처)이 없으면 번호만 적는다. 수신번호도 없으면 기기 키를 그대로 쓴다.
+    """
+    name = (device_name or "").strip()
+    key = (device_id or "").strip()
+    receiver = (receiver_number or "").strip() or key
+    if name and receiver:
+        device_line = f"{name} ({receiver})"
+    elif name:
+        device_line = name
+    elif receiver:
+        device_line = receiver
+    else:
+        device_line = "알 수 없는 기기"
+
+    caller = (caller_number or "").strip() or "번호 없음"
+    contact = (caller_name or "").strip()
+    caller_line = f"{caller} ({contact})" if contact else caller
+
+    when = local_str(ringing_at, "%Y-%m-%d %H:%M:%S") if ringing_at else local_str(now())
+    seconds = max(0, int(ring_seconds or 0))
+    state_line = f"벨 울림 미응답 (약 {seconds}초)" if seconds > 0 else "벨 울림 미응답"
+
+    return (
+        f"📞 [부재중 전화] {device_line}\n"
+        f"• 발신번호: {caller_line}\n"
+        f"• 시각: {when}\n"
+        f"• 상태: {state_line}"
+    )
+
+
+def deliver_missed_call(conn, missed_id: int) -> tuple[bool, str | None]:
+    """missed_calls 한 건을 텔레그램으로 보내고 결과를 DB 에 기록한다(v1.4.0).
+
+    설정의 `missed_call_forward_enabled` 가 꺼져 있거나 봇 토큰·채팅 ID 가 없으면
+    보내지 않고 상태만 남긴다(문자 전달과 같은 방식).
+    """
+    from .db import get_settings
+    from .timeutil import now_iso
+
+    row = conn.execute("SELECT * FROM missed_calls WHERE id = ?", (missed_id,)).fetchone()
+    if row is None:
+        return False, "부재중 전화 기록을 찾을 수 없습니다."
+
+    settings = get_settings(conn)
+    if settings.get("missed_call_forward_enabled", "1") != "1":
+        conn.execute(
+            "UPDATE missed_calls SET telegram_status = 'disabled', telegram_error = ? WHERE id = ?",
+            ("부재중 전화 알림이 꺼져 있습니다.", missed_id),
+        )
+        return False, "부재중 전화 알림이 꺼져 있습니다."
+
+    token = settings.get("telegram_bot_token", "")
+    chat_id = settings.get("telegram_chat_id", "")
+    if not token or not chat_id:
+        conn.execute(
+            "UPDATE missed_calls SET telegram_status = 'skipped', telegram_error = ? WHERE id = ?",
+            ("텔레그램 봇 토큰 또는 채팅 ID가 설정되지 않았습니다.", missed_id),
+        )
+        return False, "텔레그램이 설정되지 않았습니다."
+
+    device = conn.execute("SELECT name FROM devices WHERE id = ?", (row["device_id"],)).fetchone()
+    device_name = device["name"] if device else None
+    text = format_missed_call(
+        device_id=row["device_id"] or "",
+        device_name=device_name or (row["device_id"] or ""),
+        receiver_number=row["receiver_number"] or "",
+        caller_number=row["caller_number"] or "",
+        caller_name=row["caller_name"] or "",
+        ringing_at=row["ringing_at"],
+        ring_seconds=int(row["ring_seconds"] or 0),
+    )
+
+    ok, error = send_message(token, chat_id, text)
+    if ok:
+        conn.execute(
+            "UPDATE missed_calls SET telegram_status = 'sent', telegram_error = ?, telegram_sent_at = ? WHERE id = ?",
+            ((error or None), now_iso(), missed_id),
+        )
+    else:
+        conn.execute(
+            "UPDATE missed_calls SET telegram_status = 'failed', telegram_error = ? WHERE id = ?",
+            ((error or "")[:500], missed_id),
+        )
+    return ok, error
+
+
 def send_message(token: str, chat_id: str, text: str, timeout: float = 10.0) -> tuple[bool, str | None]:
     """텔레그램 sendMessage 호출. (성공여부, 오류메시지) 반환."""
     if not token or not chat_id:

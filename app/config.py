@@ -95,6 +95,11 @@ MAX_SETTINGS_BACKUPS = int(os.getenv("MAX_SETTINGS_BACKUPS", "100"))
 # '쿠폰 관리' 앱 설정 백업 보관 폴더 (전 앱 공통 표준 7번).
 # 자동 발신 DB·매크로 백업·CCTV 녹화·CCTV 설정 백업과 완전히 분리한다.
 COUPON_SETTINGS_BACKUP_DIR = Path(os.getenv("COUPON_SETTINGS_BACKUP_DIR") or (DATA_DIR / "coupon_settings_backups"))
+# '자동 발신' 앱 설정 백업 보관 폴더 (전 앱 공통 표준 7번).
+# 자동 발신 DB(autodialer.db)·매크로 백업·CCTV·쿠폰 설정 백업과 완전히 분리한다.
+AUTO_DIALER_SETTINGS_BACKUP_DIR = Path(
+    os.getenv("AUTO_DIALER_SETTINGS_BACKUP_DIR") or (DATA_DIR / "auto_dialer_settings_backups")
+)
 # '쿠폰 관리' 쿠폰·이미지 동기화(여러 기기 공동 관리) 보관 폴더.
 # 쿠폰 하나에 JSON 파일 하나(삭제 표시 포함) + 사진(images/<id>.jpg)으로 둔다.
 # 자동 발신 DB·매크로 백업·CCTV·쿠폰 설정 백업과 완전히 분리한다.

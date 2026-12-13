@@ -61,6 +61,14 @@ def _root(app_id: str) -> Path:
         return Path(
             getattr(config, "COUPON_SETTINGS_BACKUP_DIR", Path(config.DATA_DIR) / "coupon_settings_backups")
         )
+    if app_id == "auto-dialer":
+        return Path(
+            getattr(
+                config,
+                "AUTO_DIALER_SETTINGS_BACKUP_DIR",
+                Path(config.DATA_DIR) / "auto_dialer_settings_backups",
+            )
+        )
     return Path(getattr(config, "CCTV_SETTINGS_BACKUP_DIR", Path(config.DATA_DIR) / "cctv_settings_backups"))
 
 

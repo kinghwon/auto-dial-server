@@ -10,7 +10,7 @@ import sqlite3
 import threading
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -40,6 +40,7 @@ from .models import (
     DeviceUpdate,
     Heartbeat,
     MacroBackupIn,
+    MissedCallIn,
     RemoteSettings,
     RunBulkDelete,
     ScheduleBulkDelete,
@@ -206,6 +207,8 @@ def remote_config(conn: sqlite3.Connection, device_id: str | None = None) -> dic
         "call_recording_enabled": settings.get("call_recording_enabled", "0") == "1",
         "call_mute_volume": settings.get("call_mute_volume", "1") == "1",
         "call_mute_mic": settings.get("call_mute_mic", "1") == "1",
+        # 부재중 전화(벨 울림 미응답)를 텔레그램으로 알린다(v1.4.0, 기본 켬).
+        "missed_call_forward_enabled": settings.get("missed_call_forward_enabled", "1") == "1",
         "device_enabled": True,
     }
     if device_id:
@@ -2131,6 +2134,167 @@ def _forward_sms(sms_id: int) -> None:
         conn.close()
 
 
+# --------------------------------------------------------------------------
+# 부재중 전화 (v1.4.0)
+#
+# 앱이 벨이 울렸지만 받지 않고 끊긴 통화를 감지해 POST /api/devices/missed-call 로 올린다.
+# 서버는 /data/autodialer.db 의 missed_calls 에 한 건씩 남기고, 설정이 켜져 있으면
+# 텔레그램으로 알린다(`missed_call_forward_enabled`, 기본 켬).
+#
+# · 같은 통화를 두 번 올려도(앱 재시도·예비 서버 재전송) **60초 안의 같은 보고**는
+#   새 행을 만들지 않고 기존 행을 돌려준다(알림도 두 번 가지 않는다).
+# --------------------------------------------------------------------------
+MISSED_CALL_DEDUPE_SEC = 60
+
+
+def missed_call_dict(row: sqlite3.Row) -> dict:
+    """부재중 전화 한 건을 화면·앱이 읽기 좋은 모양으로 바꾼다."""
+    return {
+        "id": row["id"],
+        "device_id": row["device_id"],
+        "receiver_number": row["receiver_number"] or "",
+        "caller_number": row["caller_number"] or "",
+        "caller_name": row["caller_name"] or "",
+        "ring_seconds": int(row["ring_seconds"] or 0),
+        "ringing_at": row["ringing_at"],
+        "ringing_at_text": local_str(row["ringing_at"], "%m-%d %H:%M:%S") if row["ringing_at"] else "-",
+        "status": row["status"],
+        "telegram_status": row["telegram_status"],
+        "telegram_error": row["telegram_error"],
+        "created_at": row["created_at"],
+    }
+
+
+@api.post("/devices/missed-call")
+def register_missed_call(
+    payload: MissedCallIn,
+    background: BackgroundTasks,
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    """부재중 전화 한 건을 저장하고(설정이 켜져 있으면) 텔레그램으로 알린다.
+
+    앱은 벨 울림이 끝난 직후(또는 최근 통화 기록에서 부재중을 확인한 뒤) 한 번 올린다.
+    연락처 권한이 없으면 `caller_name` 이 비어 있고 번호만 온다.
+    """
+    device = ensure_device(conn, payload.device_id)
+    device_key = device["id"]
+    conn.execute("UPDATE devices SET last_seen = ? WHERE id = ?", (iso(now()), device_key))
+
+    device_phone = (_row_value(device, "phone_number") or "").strip() or device_key
+    receiver_number = (payload.receiver_number or "").strip() or device_phone
+    caller_number = (payload.caller_number or "").strip()
+    caller_name = (payload.caller_name or "").strip()
+
+    ringing_at = None
+    if payload.ringing_at:
+        try:
+            ringing_at = iso(parse_dt(payload.ringing_at))
+        except ValueError:
+            ringing_at = None
+    if ringing_at is None and payload.ringing_ts:
+        ringing_at = iso(datetime.fromtimestamp(payload.ringing_ts / 1000, tz=config.TZ))
+    if ringing_at is None:
+        ringing_at = iso(now())
+
+    # 같은 통화 중복 보고 — 앱 재시도·예비 서버 전송으로 두 번 와도 한 건으로 본다.
+    cutoff = iso(now() - timedelta(seconds=MISSED_CALL_DEDUPE_SEC))
+    duplicate = conn.execute(
+        """SELECT * FROM missed_calls
+           WHERE device_id = ? AND caller_number = ? AND created_at >= ?
+           ORDER BY id DESC LIMIT 1""",
+        (device_key, caller_number, cutoff),
+    ).fetchone()
+    if duplicate is not None:
+        return {
+            "ok": True,
+            "id": duplicate["id"],
+            "duplicate": True,
+            "telegram_status": duplicate["telegram_status"],
+            "missed": missed_call_dict(duplicate),
+        }
+
+    cursor = conn.execute(
+        """INSERT INTO missed_calls
+               (device_id, receiver_number, caller_number, caller_name,
+                ring_seconds, ringing_at, status, created_at, telegram_status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')""",
+        (
+            device_key,
+            receiver_number,
+            caller_number,
+            caller_name,
+            int(payload.ring_seconds or 0),
+            ringing_at,
+            (payload.status or "missed")[:20],
+            iso(now()),
+        ),
+    )
+    missed_id = int(cursor.lastrowid)
+    who = caller_name or caller_number or "번호 없음"
+    db.log(
+        conn,
+        f"부재중 전화: {who} → {device['name']} (id={missed_id}, {int(payload.ring_seconds or 0)}초)",
+    )
+
+    settings = db.get_settings(conn)
+    if (
+        settings.get("missed_call_forward_enabled", "1") == "1"
+        and settings.get("telegram_bot_token")
+        and settings.get("telegram_chat_id")
+    ):
+        background.add_task(_forward_missed_call, missed_id)
+        telegram_status = "pending"
+    else:
+        telegram_status = "skipped"
+        conn.execute(
+            "UPDATE missed_calls SET telegram_status = 'skipped', telegram_error = ? WHERE id = ?",
+            ("부재중 알림 또는 텔레그램 설정이 꺼져 있습니다.", missed_id),
+        )
+
+    row = conn.execute("SELECT * FROM missed_calls WHERE id = ?", (missed_id,)).fetchone()
+    return {
+        "ok": True,
+        "id": missed_id,
+        "duplicate": False,
+        "telegram_status": telegram_status,
+        "missed": missed_call_dict(row),
+    }
+
+
+def _forward_missed_call(missed_id: int) -> None:
+    """부재중 전화 한 건을 텔레그램으로 보낸다(백그라운드 작업)."""
+    conn = db.connect()
+    try:
+        ok, error = telegram_client.deliver_missed_call(conn, missed_id)
+        if not ok:
+            logger.warning("부재중 전화 텔레그램 전달 실패 (id=%s): %s", missed_id, error)
+    finally:
+        conn.close()
+
+
+@api.get("/devices/missed-calls")
+def list_missed_calls(
+    limit: int = Query(default=50, ge=1, le=500),
+    device_id: Optional[str] = Query(default=None, max_length=64),
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    """최근 부재중 전화 목록(최신순). 대시보드·앱 확인용."""
+    clauses = ["deleted_at IS NULL"]
+    params: list = []
+    if device_id:
+        clauses.append("device_id = ?")
+        params.append(resolve_device_key(conn, device_id))
+    rows = conn.execute(
+        f"SELECT * FROM missed_calls WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT ?",
+        (*params, limit),
+    ).fetchall()
+    return {
+        "ok": True,
+        "count": len(rows),
+        "missed_calls": [missed_call_dict(row) for row in rows],
+    }
+
+
 @api.get("/sms")
 def list_sms(
     limit: int = Query(default=50, ge=1, le=500),
@@ -2595,6 +2759,7 @@ def get_settings(conn: sqlite3.Connection = Depends(get_conn)):
             "chat_id": settings.get("telegram_chat_id", ""),
             "enabled": settings.get("telegram_enabled", "1") == "1",
             "sms_forward_enabled": settings.get("sms_forward_enabled", "1") == "1",
+            "missed_call_forward_enabled": settings.get("missed_call_forward_enabled", "1") == "1",
             "configured": bool(settings.get("telegram_bot_token") and settings.get("telegram_chat_id")),
         },
         # 폰에 내려보내는 원격 동작 설정(APK 재설치 없이 변경)
@@ -2625,10 +2790,16 @@ def save_remote_settings(payload: RemoteSettings, conn: sqlite3.Connection = Dep
         db.set_setting(conn, "call_mute_volume", "1" if payload.call_mute_volume else "0")
     if payload.call_mute_mic is not None:
         db.set_setting(conn, "call_mute_mic", "1" if payload.call_mute_mic else "0")
+    if payload.missed_call_forward_enabled is not None:
+        db.set_setting(
+            conn,
+            "missed_call_forward_enabled",
+            "1" if payload.missed_call_forward_enabled else "0",
+        )
     cfg = remote_config(conn)
     db.log(
         conn,
-        "원격 기기 설정 저장: 확인 {}초 · 간격 {}초 · SMS 전달 {} · MMS 전달 {} · 통화 녹음 {} · 통화 볼륨 최소화 {} · 내 소리 차단 {}".format(
+        "원격 기기 설정 저장: 확인 {}초 · 간격 {}초 · SMS 전달 {} · MMS 전달 {} · 통화 녹음 {} · 통화 볼륨 최소화 {} · 내 소리 차단 {} · 부재중 알림 {}".format(
             cfg["poll_interval_sec"],
             cfg["call_gap_sec"],
             "ON" if cfg["sms_forward_enabled"] else "OFF",
@@ -2636,6 +2807,7 @@ def save_remote_settings(payload: RemoteSettings, conn: sqlite3.Connection = Dep
             "ON" if cfg["call_recording_enabled"] else "OFF",
             "ON" if cfg["call_mute_volume"] else "OFF",
             "ON" if cfg["call_mute_mic"] else "OFF",
+            "ON" if cfg["missed_call_forward_enabled"] else "OFF",
         ),
     )
     return {"ok": True, "remote": cfg}
@@ -3371,6 +3543,77 @@ def coupon_settings_delete(backup_id: str):
         raise HTTPException(status_code=404, detail="저장된 설정 백업이 없습니다.")
     logger.info("쿠폰 관리 설정 백업 삭제: %s", cleaned)
     return {"ok": True, "app_id": COUPON_SETTINGS_APP_ID, "deleted": cleaned}
+
+
+# --------------------------------------------------------------------------
+# '자동 발신' 앱 설정 백업 (전 앱 공통 표준 7번, v1.4.0)
+#
+# · 보관: /data/auto_dialer_settings_backups/auto-dialer/<id>.json — 백업 하나에 파일 하나.
+#   같은 이름으로 저장해도 덮어쓰지 않는다(모든 저장 이력 보존).
+#   자동 발신 DB·매크로 백업·CCTV·쿠폰 설정과 완전히 분리된 폴더다.
+# · 비밀 값(API 키)은 앱이 백업 본문에서 뺀다.
+# · 폰 앱이 키 없이 저장·조회·삭제하므로 공개한다(설정 값에 비밀 번호·토큰은 없다).
+# --------------------------------------------------------------------------
+AUTO_DIALER_SETTINGS_APP_ID = "auto-dialer"
+
+
+@apps.get("/auto-dialer/settings-backups")
+def auto_dialer_settings_list():
+    """자동 발신 설정 백업 목록(최신 저장 순, 설정 본문 제외)."""
+    backups = settings_store.list_backups(AUTO_DIALER_SETTINGS_APP_ID)
+    return {
+        "ok": True,
+        "app_id": AUTO_DIALER_SETTINGS_APP_ID,
+        "count": len(backups),
+        "max": int(getattr(config, "MAX_SETTINGS_BACKUPS", 100) or 100),
+        "backups": backups,
+    }
+
+
+@apps.post("/auto-dialer/settings-backups")
+async def auto_dialer_settings_save(request: Request):
+    """지금 앱 설정을 서버에 백업한다(같은 이름이어도 새 파일로 따로 저장)."""
+    try:
+        body = await request.json()
+    except ValueError:
+        body = {}
+    body = body if isinstance(body, dict) else {}
+    settings = body.get("settings")
+    if not isinstance(settings, dict):
+        raise HTTPException(status_code=400, detail="settings 는 JSON 객체여야 합니다.")
+    try:
+        meta, created = settings_store.save_backup(
+            AUTO_DIALER_SETTINGS_APP_ID,
+            str(body.get("name") or ""),
+            str(body.get("device_name") or ""),
+            settings,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except OSError as exc:
+        logger.error("자동 발신 설정 백업 저장 실패: %s", exc)
+        raise HTTPException(status_code=500, detail="설정 백업을 저장하지 못했습니다.")
+    logger.info("자동 발신 설정 백업 저장: '%s' %s\uac1c \ud56d\ubaa9", meta["name"], meta["keys"])
+    return {"ok": True, "app_id": AUTO_DIALER_SETTINGS_APP_ID, "created": created, "backup": meta}
+
+
+@apps.get("/auto-dialer/settings-backups/{backup_id}")
+def auto_dialer_settings_detail(backup_id: str):
+    """백업 하나의 전체 설정 값(불러오기)."""
+    backup = settings_store.get_backup(AUTO_DIALER_SETTINGS_APP_ID, (backup_id or "").strip())
+    if backup is None:
+        raise HTTPException(status_code=404, detail="저장된 설정 백업이 없습니다.")
+    return {"ok": True, "app_id": AUTO_DIALER_SETTINGS_APP_ID, "backup": backup}
+
+
+@apps.delete("/auto-dialer/settings-backups/{backup_id}")
+def auto_dialer_settings_delete(backup_id: str):
+    """설정 백업 삭제."""
+    cleaned = (backup_id or "").strip()
+    if not settings_store.delete_backup(AUTO_DIALER_SETTINGS_APP_ID, cleaned):
+        raise HTTPException(status_code=404, detail="저장된 설정 백업이 없습니다.")
+    logger.info("자동 발신 설정 백업 삭제: %s", cleaned)
+    return {"ok": True, "app_id": AUTO_DIALER_SETTINGS_APP_ID, "deleted": cleaned}
 
 
 app.include_router(cctv.router)

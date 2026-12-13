@@ -494,6 +494,34 @@ class SmsIncoming(BaseModel):
         return self
 
 
+class MissedCallIn(BaseModel):
+    """부재중 전화 보고(v1.4.0).
+
+    앱이 **벨이 울렸는데 받지 않고 끊긴 통화**를 감지해 한 건씩 올린다.
+    같은 통화를 두 번 올려도(재시도·알림 중복) 서버가 60초 안의 같은 보고를 하나로 본다.
+    """
+
+    device_id: str = Field(min_length=1, max_length=64)
+    # 벨을 울린 번호·저장된 이름(연락처 권한이 없으면 번호만 온다).
+    caller_number: str = Field(default="", max_length=40)
+    caller_name: str = Field(default="", max_length=80)
+    # 벨이 울린 시간(초). 알 수 없으면 0.
+    ring_seconds: int = Field(default=0, ge=0, le=3600)
+    # 이 전화를 받은 번호(그 기기의 번호). 없으면 devices.phone_number 로 채운다.
+    receiver_number: Optional[str] = Field(default=None, max_length=40)
+    ringing_at: Optional[str] = None
+    ringing_ts: Optional[int] = None  # epoch millis (앱에서 보내는 경우)
+    # 앱이 판단한 상태. 지금은 'missed' 만 쓴다(나중에 거절·차단 등으로 넓힐 수 있게 열어 둔다).
+    status: str = Field(default="missed", max_length=20)
+
+    @field_validator("caller_number", "caller_name", "receiver_number")
+    @classmethod
+    def _trim(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip()
+
+
 class TelegramSettings(BaseModel):
     bot_token: Optional[str] = Field(default=None, max_length=200)
     chat_id: Optional[str] = Field(default=None, max_length=80)
@@ -522,6 +550,8 @@ class RemoteSettings(BaseModel):
     call_recording_enabled: Optional[bool] = None  # 통화 녹음(기본 끔)
     call_mute_volume: Optional[bool] = None  # 통화 볼륨 0(기본 켬)
     call_mute_mic: Optional[bool] = None  # 내 소리 차단 = 마이크 음소거(기본 켬)
+    # 부재중 전화(벨 울림 미응답)를 텔레그램으로 알린다(v1.4.0, 기본 켬)
+    missed_call_forward_enabled: Optional[bool] = None
 
 
 class MacroBackupIn(BaseModel):

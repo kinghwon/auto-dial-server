@@ -122,6 +122,24 @@ CREATE TABLE IF NOT EXISTS device_aliases (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS missed_calls (
+    -- 부재중 전화(벨이 울렸지만 받지 않은 통화) 기록.
+    -- 앱이 벨 울림이 끝난 뒤(또는 최근 통화 기록에서 부재중을 확인한 뒤) 한 건씩 올린다.
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id        TEXT,
+    receiver_number  TEXT DEFAULT '',
+    caller_number    TEXT DEFAULT '',
+    caller_name      TEXT DEFAULT '',
+    ring_seconds     INTEGER NOT NULL DEFAULT 0,
+    ringing_at       TEXT,
+    status           TEXT NOT NULL DEFAULT 'missed',
+    created_at       TEXT NOT NULL,
+    telegram_status  TEXT NOT NULL DEFAULT 'pending',
+    telegram_error   TEXT,
+    telegram_sent_at TEXT,
+    deleted_at       TEXT DEFAULT NULL
+);
+
 CREATE TABLE IF NOT EXISTS settings (
     key        TEXT PRIMARY KEY,
     value      TEXT,
@@ -144,6 +162,8 @@ CREATE INDEX IF NOT EXISTS idx_runs_schedule ON runs(schedule_id);
 CREATE INDEX IF NOT EXISTS idx_schedules_next ON schedules(status, next_run_at);
 CREATE INDEX IF NOT EXISTS idx_sms_created ON sms_inbox(created_at);
 CREATE INDEX IF NOT EXISTS idx_sms_telegram ON sms_inbox(telegram_status);
+CREATE INDEX IF NOT EXISTS idx_missed_created ON missed_calls(created_at);
+CREATE INDEX IF NOT EXISTS idx_missed_device ON missed_calls(device_id, created_at);
 """
 
 # 로그 분류. 메시지 앞부분으로 자동 분류하고, 대시보드에서 분류별로 걸러 볼 수 있다.
@@ -183,6 +203,8 @@ DEFAULT_SETTINGS = {
     "telegram_enabled": "1",
     "sms_forward_enabled": "1",
     "mms_forward_enabled": "1",
+    # 부재중 전화(벨 울림 미응답)를 텔레그램으로 알린다(v1.4.0, 기본 켬).
+    "missed_call_forward_enabled": "1",
     # 앱(폰)에 내려보내는 원격 동작 설정. APK 재설치 없이 대시보드에서 바꿀 수 있다.
     "poll_interval_sec": "5",
     "call_gap_sec": "3",

@@ -1020,6 +1020,8 @@ DEFAULT_REMOTE = {
     "call_recording_enabled": False,
     "call_mute_volume": True,
     "call_mute_mic": True,
+    # 부재중 전화 텔레그램 알림(v1.4.0, 기본 켬)
+    "missed_call_forward_enabled": True,
     "device_enabled": True,
 }
 
