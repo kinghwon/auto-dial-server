@@ -102,6 +102,8 @@ CREATE TABLE IF NOT EXISTS sms_inbox (
     device_id          TEXT,
     sender             TEXT DEFAULT '',
     receiver_number    TEXT DEFAULT '',
+    -- 수신/발신 구분: inbound = 폰이 받은 문자, outbound = 서버가 보낸 메시지(부재중 전화 알림 등).
+    direction          TEXT NOT NULL DEFAULT 'inbound',
     body               TEXT DEFAULT '',
     received_at        TEXT,
     created_at         TEXT NOT NULL,
@@ -133,6 +135,8 @@ CREATE TABLE IF NOT EXISTS missed_calls (
     ring_seconds     INTEGER NOT NULL DEFAULT 0,
     ringing_at       TEXT,
     status           TEXT NOT NULL DEFAULT 'missed',
+    -- 이 알림을 '수/발신 문자' 탭에 발신 메시지로 남긴 sms_inbox 행(없으면 NULL).
+    sms_id           INTEGER,
     created_at       TEXT NOT NULL,
     telegram_status  TEXT NOT NULL DEFAULT 'pending',
     telegram_error   TEXT,
@@ -162,6 +166,7 @@ CREATE INDEX IF NOT EXISTS idx_runs_schedule ON runs(schedule_id);
 CREATE INDEX IF NOT EXISTS idx_schedules_next ON schedules(status, next_run_at);
 CREATE INDEX IF NOT EXISTS idx_sms_created ON sms_inbox(created_at);
 CREATE INDEX IF NOT EXISTS idx_sms_telegram ON sms_inbox(telegram_status);
+-- 수신/발신 구분 인덱스는 _migrate 에서 만든다(예전 DB 는 컬럼이 없어 여기서 만들면 실패).
 CREATE INDEX IF NOT EXISTS idx_missed_created ON missed_calls(created_at);
 CREATE INDEX IF NOT EXISTS idx_missed_device ON missed_calls(device_id, created_at);
 """
@@ -385,6 +390,17 @@ def _migrate(conn: sqlite3.Connection) -> list[str]:
         # 서버에 저장한 첨부 파일 목록(JSON: path/filename/content_type).
         conn.execute("ALTER TABLE sms_inbox ADD COLUMN attachment_paths TEXT")
         added.append("sms_inbox.attachment_paths")
+    if "direction" not in sms_columns:
+        # 수신/발신 구분. 기존 문자는 모두 수신(inbound)으로 채운다.
+        conn.execute("ALTER TABLE sms_inbox ADD COLUMN direction TEXT NOT NULL DEFAULT 'inbound'")
+        added.append("sms_inbox.direction (수신/발신 구분)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sms_direction ON sms_inbox(direction, created_at)")
+
+    # 부재중 전화 알림을 발신 메시지(sms_inbox)로도 남기므로 그 행 번호를 연결한다.
+    missed_columns = {row["name"] for row in conn.execute("PRAGMA table_info(missed_calls)")}
+    if "sms_id" not in missed_columns:
+        conn.execute("ALTER TABLE missed_calls ADD COLUMN sms_id INTEGER")
+        added.append("missed_calls.sms_id")
 
     # 대시보드에서 고친 기기 이름·번호·모델·안드로이드 버전을 앱 등록 정보가 덮어쓰지 않도록 표시한다.
     for column, note in (

@@ -55,7 +55,7 @@ from .models import (
     TelegramTest,
 )
 from . import telegram_client
-from .phoneutil import normalize_phone
+from .phoneutil import format_phone, normalize_phone
 from .timeutil import end_date_deadline, iso, local_str, next_occurrence, now, now_iso, parse_dt
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -510,9 +510,15 @@ def sms_dict(row: sqlite3.Row, device_phones: dict[str, str] | None = None) -> d
     receiver_number = (_row_value(row, "receiver_number") or "").strip()
     if not receiver_number and device_phones:
         receiver_number = (device_phones.get(row["device_id"]) or "").strip()
+    # 수신(inbound) = 폰이 받은 문자 · 발신(outbound) = 서버가 보낸 메시지(부재중 전화 알림 등).
+    direction = (_row_value(row, "direction") or "inbound")
+    if direction not in ("inbound", "outbound"):
+        direction = "inbound"
     return {
         "id": row["id"],
         "device_id": row["device_id"],
+        "direction": direction,
+        "direction_text": "발신" if direction == "outbound" else "수신",
         "sender": row["sender"],
         "receiver_number": receiver_number,
         "body": row["body"],
@@ -600,9 +606,16 @@ def stats(conn: sqlite3.Connection = Depends(get_conn)):
            WHERE deleted_at IS NULL AND type = 'call' AND status IN ('done','failed') AND finished_at >= ?""",
         (today_start,),
     ).fetchone()["c"]
-    sms_today = conn.execute(
-        "SELECT COUNT(*) AS c FROM sms_inbox WHERE deleted_at IS NULL AND created_at >= ?", (today_start,)
-    ).fetchone()["c"]
+    sms_today_rows = conn.execute(
+        """SELECT
+             SUM(CASE WHEN COALESCE(direction, 'inbound') = 'inbound' THEN 1 ELSE 0 END) AS inbound,
+             SUM(CASE WHEN direction = 'outbound' THEN 1 ELSE 0 END) AS outbound
+           FROM sms_inbox WHERE deleted_at IS NULL AND created_at >= ?""",
+        (today_start,),
+    ).fetchone()
+    # '오늘 수신 문자'는 폰이 받은 문자만 센다(서버가 보낸 부재중 알림 같은 발신 메시지는 뺀다).
+    sms_today = int(sms_today_rows["inbound"] or 0)
+    sms_outbound_today = int(sms_today_rows["outbound"] or 0)
     # 보낸(발신) 문자·전화 건수: 수신 문자(sms_inbox)와 구분해 발신 작업(tasks)에서 센다.
     sms_sent_today = conn.execute(
         """SELECT COUNT(*) AS c FROM tasks
@@ -624,7 +637,8 @@ def stats(conn: sqlite3.Connection = Depends(get_conn)):
     ).fetchone()
     telegram_failed = conn.execute(
         """SELECT COUNT(*) AS c FROM sms_inbox
-           WHERE deleted_at IS NULL AND telegram_status IN ('failed','pending')"""
+           WHERE deleted_at IS NULL AND COALESCE(direction, 'inbound') = 'inbound'
+             AND telegram_status IN ('failed','pending')"""
     ).fetchone()["c"]
     upcoming = conn.execute(
         """SELECT * FROM schedules WHERE status = 'active' AND deleted_at IS NULL AND next_run_at IS NOT NULL
@@ -649,7 +663,7 @@ def stats(conn: sqlite3.Connection = Depends(get_conn)):
             "call_done": int(sent_totals["call_done"] or 0),
             "call_failed": int(sent_totals["call_failed"] or 0),
         },
-        "sms": {"today": sms_today, "telegram_issue": telegram_failed},
+        "sms": {"today": sms_today, "outbound_today": sms_outbound_today, "telegram_issue": telegram_failed},
         "upcoming": [
             {
                 "id": row["id"],
@@ -2030,8 +2044,8 @@ def incoming_sms(payload: SmsIncoming, background: BackgroundTasks, conn: sqlite
         received_at = iso(now())
 
     cursor = conn.execute(
-        """INSERT INTO sms_inbox(device_id, sender, receiver_number, body, received_at, created_at, telegram_status)
-           VALUES (?, ?, ?, ?, ?, ?, 'pending')""",
+        """INSERT INTO sms_inbox(device_id, sender, receiver_number, direction, body, received_at, created_at, telegram_status)
+           VALUES (?, ?, ?, 'inbound', ?, ?, ?, 'pending')""",
         (device_key, payload.sender, receiver_number, payload.body, received_at, iso(now())),
     )
     sms_id = int(cursor.lastrowid)
@@ -2161,6 +2175,7 @@ def missed_call_dict(row: sqlite3.Row) -> dict:
         "status": row["status"],
         "telegram_status": row["telegram_status"],
         "telegram_error": row["telegram_error"],
+        "sms_id": _row_value(row, "sms_id"),
         "created_at": row["created_at"],
     }
 
@@ -2182,7 +2197,10 @@ def register_missed_call(
 
     device_phone = (_row_value(device, "phone_number") or "").strip() or device_key
     receiver_number = (payload.receiver_number or "").strip() or device_phone
-    caller_number = (payload.caller_number or "").strip()
+    # 발신번호에 하이픈을 넣어 보여 준다(01012345678 → 010-1234-5678, 15881234 → 1588-1234).
+    # 이미 하이픈이 있어도 숫자만 다시 모아 한 가지 표기로 맞추고, 번호로 읽을 수 없는
+    # 값("발신번호 표시제한" 등)은 들어온 그대로 둔다.
+    caller_number = format_phone(payload.caller_number)
     caller_name = (payload.caller_name or "").strip()
 
     ringing_at = None
@@ -2210,6 +2228,7 @@ def register_missed_call(
             "id": duplicate["id"],
             "duplicate": True,
             "telegram_status": duplicate["telegram_status"],
+            "sms_id": _row_value(duplicate, "sms_id"),
             "missed": missed_call_dict(duplicate),
         }
 
@@ -2236,6 +2255,26 @@ def register_missed_call(
         f"부재중 전화: {who} → {device['name']} (id={missed_id}, {int(payload.ring_seconds or 0)}초)",
     )
 
+    # 이 알림을 '수/발신 문자' 탭의 발신(outbound) 메시지로도 남긴다.
+    # 본문은 텔레그램으로 보내는 그 메시지 그대로라, 웹에서 받은 문자처럼 펼쳐 볼 수 있다.
+    message_text = telegram_client.format_missed_call(
+        device_id=device_key,
+        device_name=device["name"] or device_key,
+        receiver_number=receiver_number,
+        caller_number=caller_number,
+        caller_name=caller_name,
+        ringing_at=ringing_at,
+        ring_seconds=int(payload.ring_seconds or 0),
+    )
+    sms_cursor = conn.execute(
+        """INSERT INTO sms_inbox
+               (device_id, sender, receiver_number, direction, body, received_at, created_at, telegram_status)
+           VALUES (?, ?, ?, 'outbound', ?, ?, ?, 'pending')""",
+        (device_key, caller_number, receiver_number, message_text, iso(now()), iso(now())),
+    )
+    sms_id = int(sms_cursor.lastrowid)
+    conn.execute("UPDATE missed_calls SET sms_id = ? WHERE id = ?", (sms_id, missed_id))
+
     settings = db.get_settings(conn)
     if (
         settings.get("missed_call_forward_enabled", "1") == "1"
@@ -2250,6 +2289,10 @@ def register_missed_call(
             "UPDATE missed_calls SET telegram_status = 'skipped', telegram_error = ? WHERE id = ?",
             ("부재중 알림 또는 텔레그램 설정이 꺼져 있습니다.", missed_id),
         )
+        conn.execute(
+            "UPDATE sms_inbox SET telegram_status = 'skipped', telegram_error = ? WHERE id = ?",
+            ("부재중 알림 또는 텔레그램 설정이 꺼져 있습니다.", sms_id),
+        )
 
     row = conn.execute("SELECT * FROM missed_calls WHERE id = ?", (missed_id,)).fetchone()
     return {
@@ -2257,8 +2300,24 @@ def register_missed_call(
         "id": missed_id,
         "duplicate": False,
         "telegram_status": telegram_status,
+        "sms_id": sms_id,
         "missed": missed_call_dict(row),
     }
+
+
+def _sync_missed_call_message_status(conn: sqlite3.Connection, missed_id: int) -> None:
+    """부재중 알림의 텔레그램 결과를 같은 알림의 발신 메시지(sms_inbox)에 옮긴다."""
+    row = conn.execute(
+        "SELECT sms_id, telegram_status, telegram_error, telegram_sent_at FROM missed_calls WHERE id = ?",
+        (missed_id,),
+    ).fetchone()
+    if row is None or not row["sms_id"]:
+        return
+    conn.execute(
+        """UPDATE sms_inbox
+           SET telegram_status = ?, telegram_error = ?, telegram_sent_at = ? WHERE id = ?""",
+        (row["telegram_status"], row["telegram_error"], row["telegram_sent_at"], row["sms_id"]),
+    )
 
 
 def _forward_missed_call(missed_id: int) -> None:
@@ -2266,6 +2325,7 @@ def _forward_missed_call(missed_id: int) -> None:
     conn = db.connect()
     try:
         ok, error = telegram_client.deliver_missed_call(conn, missed_id)
+        _sync_missed_call_message_status(conn, missed_id)
         if not ok:
             logger.warning("부재중 전화 텔레그램 전달 실패 (id=%s): %s", missed_id, error)
     finally:
@@ -2299,14 +2359,26 @@ def list_missed_calls(
 def list_sms(
     limit: int = Query(default=50, ge=1, le=500),
     device_id: Optional[str] = Query(default=None, max_length=64),
+    direction: str = Query(default="all", max_length=10),
     conn: sqlite3.Connection = Depends(get_conn),
 ):
-    """수신 문자 목록(최신 순). MMS 사진은 attachments[].url 로 바로 볼 수 있다."""
-    where = " WHERE deleted_at IS NULL"
+    """수/발신 문자 목록(최신 순). MMS 사진은 attachments[].url 로 바로 볼 수 있다.
+
+    `direction` 으로 걸러 본다: `all`(기본) · `inbound`(수신 문자) · `outbound`(발신 메시지).
+    응답의 `counts` 는 구분별 전체 건수(탭·필터 배지용)다.
+    """
+    clauses = ["deleted_at IS NULL"]
     values: list = []
     if device_id:
-        where += " AND device_id = ?"
+        clauses.append("device_id = ?")
         values.append(device_id)
+    picked = (direction or "all").strip().lower()
+    if picked not in ("all", "inbound", "outbound"):
+        picked = "all"
+    if picked != "all":
+        clauses.append("direction = ?")
+        values.append(picked)
+    where = " WHERE " + " AND ".join(clauses)
     rows = conn.execute(
         f"SELECT * FROM sms_inbox{where} ORDER BY id DESC LIMIT ?", values + [limit]
     ).fetchall()
@@ -2318,7 +2390,21 @@ def list_sms(
         item = sms_dict(row, phones)
         item["device_name"] = names.get(row["device_id"], row["device_id"])
         items.append(item)
-    return {"messages": items, "count": len(items), "total": int(total or 0)}
+    counts = {"all": 0, "inbound": 0, "outbound": 0}
+    for count_row in conn.execute(
+        """SELECT COALESCE(direction, 'inbound') AS d, COUNT(*) AS c FROM sms_inbox
+           WHERE deleted_at IS NULL GROUP BY COALESCE(direction, 'inbound')"""
+    ):
+        key = count_row["d"] or "inbound"
+        counts[key] = counts.get(key, 0) + int(count_row["c"] or 0)
+    counts["all"] = counts["inbound"] + counts["outbound"]
+    return {
+        "messages": items,
+        "count": len(items),
+        "total": int(total or 0),
+        "direction": picked,
+        "counts": counts,
+    }
 
 
 @api.post("/sms/{sms_id}/resend")
@@ -2327,12 +2413,51 @@ def resend_sms(sms_id: int, conn: sqlite3.Connection = Depends(get_conn)):
         "SELECT * FROM sms_inbox WHERE id = ? AND deleted_at IS NULL", (sms_id,)
     ).fetchone()
     if row is None:
-        raise HTTPException(status_code=404, detail="수신 문자를 찾을 수 없습니다.")
+        raise HTTPException(status_code=404, detail="문자를 찾을 수 없습니다.")
+    if (_row_value(row, "direction") or "inbound") == "outbound":
+        return _resend_outbound_message(conn, row)
     conn.execute(
         "UPDATE sms_inbox SET telegram_status = 'pending', telegram_attempts = 0, telegram_error = NULL WHERE id = ?",
         (sms_id,),
     )
     ok, error = telegram_client.deliver_sms_notification(conn, sms_id)
+    return {"ok": ok, "error": error}
+
+
+def _resend_outbound_message(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
+    """발신 메시지(부재중 전화 알림 등)를 텔레그램으로 다시 보낸다.
+
+    부재중 전화에서 만들어진 메시지면 원래 알림(missed_calls)을 다시 보내
+    본문·상태가 한쪽으로만 바뀌지 않게 하고, 그 밖의 발신 메시지는 저장된 본문을 보낸다.
+    """
+    conn.execute(
+        "UPDATE sms_inbox SET telegram_status = 'pending', telegram_attempts = 0, telegram_error = NULL WHERE id = ?",
+        (row["id"],),
+    )
+    linked = conn.execute(
+        "SELECT id FROM missed_calls WHERE sms_id = ? ORDER BY id DESC LIMIT 1", (row["id"],)
+    ).fetchone()
+    if linked is not None:
+        missed_id = int(linked["id"])
+        ok, error = telegram_client.deliver_missed_call(conn, missed_id)
+        _sync_missed_call_message_status(conn, missed_id)
+        return {"ok": ok, "error": error}
+
+    settings = db.get_settings(conn)
+    ok, error = telegram_client.send_message(
+        settings.get("telegram_bot_token", ""),
+        settings.get("telegram_chat_id", ""),
+        row["body"] or "",
+    )
+    conn.execute(
+        """UPDATE sms_inbox SET telegram_status = ?, telegram_error = ?, telegram_sent_at = ? WHERE id = ?""",
+        (
+            "sent" if ok else "failed",
+            None if ok else (error or "")[:500],
+            now_iso() if ok else None,
+            row["id"],
+        ),
+    )
     return {"ok": ok, "error": error}
 
 
@@ -2473,10 +2598,10 @@ def delete_all_sms(conn: sqlite3.Connection = Depends(get_conn)):
 # 삭제 보관함 (소프트 삭제된 스케줄·실행 기록·발신 작업·수신 문자)
 # --------------------------------------------------------------------------
 ARCHIVE_KINDS = ("schedules", "runs", "tasks", "sms")
-ARCHIVE_KIND_LABELS = {"schedules": "스케줄", "runs": "실행 기록", "tasks": "발신 작업", "sms": "수신 문자"}
+ARCHIVE_KIND_LABELS = {"schedules": "스케줄", "runs": "실행 기록", "tasks": "발신 작업", "sms": "문자"}
 ARCHIVE_TABLES = {"schedules": "schedules", "runs": "runs", "tasks": "tasks", "sms": "sms_inbox"}
 ARCHIVE_RESTORE_TABLES = {"schedule": "schedules", "run": "runs", "task": "tasks", "sms": "sms_inbox"}
-ARCHIVE_RESTORE_LABELS = {"schedule": "스케줄", "run": "실행 기록", "task": "발신 작업", "sms": "수신 문자"}
+ARCHIVE_RESTORE_LABELS = {"schedule": "스케줄", "run": "실행 기록", "task": "발신 작업", "sms": "문자"}
 
 
 def _archive_schedule_items(conn, q, start, end) -> list[dict]:
@@ -2629,6 +2754,8 @@ def _archive_sms_items(conn, q, start, end) -> list[dict]:
                 "id": row["id"],
                 "title": f"{row['sender'] or '발신번호 없음'} → {item['receiver_number'] or '-'}",
                 "detail": preview or ("📷 MMS 사진" if item["attachments"] else "(내용 없음)"),
+                "direction": item["direction"],
+                "direction_text": item["direction_text"],
                 "sender": row["sender"],
                 "receiver_number": item["receiver_number"],
                 "body": row["body"],

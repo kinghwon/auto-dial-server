@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 
 from . import config
+from .phoneutil import format_phone
 from .timeutil import local_str, now
 
 logger = logging.getLogger(__name__)
@@ -77,7 +78,7 @@ def format_missed_call(
     """
     name = (device_name or "").strip()
     key = (device_id or "").strip()
-    receiver = (receiver_number or "").strip() or key
+    receiver = format_phone(receiver_number) or key
     if name and receiver:
         device_line = f"{name} ({receiver})"
     elif name:
@@ -87,7 +88,7 @@ def format_missed_call(
     else:
         device_line = "알 수 없는 기기"
 
-    caller = (caller_number or "").strip() or "번호 없음"
+    caller = format_phone(caller_number) or "번호 없음"
     contact = (caller_name or "").strip()
     caller_line = f"{caller} ({contact})" if contact else caller
 

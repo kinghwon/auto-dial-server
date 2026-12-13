@@ -28,7 +28,7 @@ cd projects/auto-dial-server-repo
 테스트:
 
 ```bash
-.venv/bin/python -m pytest        # 399개 (2026-12-01 기준, 날짜 의존 test_end_date_created_and_returned 1건 제외)
+.venv/bin/python -m pytest        # 449개 (2026-12-13 기준, 날짜 의존 test_end_date_created_and_returned 1건 제외)
 ```
 
 ## 3. 예비 서버(Render) 이중화 구조
@@ -143,10 +143,16 @@ APK 본체는 동기화하지 않으므로, 예비 서버의 `/api/apps/{app}/do
 
 | 엔드포인트 | 하는 일 |
 |---|---|
-| `POST /api/devices/missed-call` | 부재중 한 건 보고 `{device_id, caller_number, caller_name?, ring_seconds, ringing_at?/ringing_ts?, receiver_number?, status?}`. 응답 `{ok, id, duplicate, telegram_status, missed}` |
+| `POST /api/devices/missed-call` | 부재중 한 건 보고 `{device_id, caller_number, caller_name?, ring_seconds, ringing_at?/ringing_ts?, receiver_number?, status?}`. 응답 `{ok, id, duplicate, telegram_status, sms_id, missed}` |
 | `GET /api/devices/missed-calls?limit=50&device_id=` | 최근 부재중 목록(최신순) |
 
 * 저장: 기존 DB(`autodialer.db`)의 **`missed_calls`** 테이블(기기·수신번호·발신번호·이름·벨 시간·시각·텔레그램 상태).
+* **발신번호는 하이픈 표기**로 저장·표시한다 — `01012345678` → `010-1234-5678`, `021234567` → `02-123-4567`,
+  `15881234` → `1588-1234`. 이미 하이픈이 있어도 숫자만 다시 모아 한 가지 표기로 맞추고(`app/phoneutil.py` `format_phone`),
+  `발신번호 표시제한` 처럼 번호로 읽을 수 없는 값은 들어온 그대로 둔다.
+* **같은 알림을 `수/발신 문자` 탭의 발신 메시지로도 남긴다** — 텔레그램으로 보낸 본문 그대로
+  `sms_inbox` 에 `direction='outbound'` 로 저장하고 `missed_calls.sms_id` 로 서로 연결한다.
+  텔레그램 결과(sent·failed·skipped)도 두 행에 같이 기록된다. 텔레그램이 꺼져 있어도 발신 메시지는 남는다.
 * 텔레그램(설정이 켜져 있을 때):
 ```
 📞 [부재중 전화] {기기명} ({수신번호})
@@ -158,6 +164,23 @@ APK 본체는 동기화하지 않으므로, 예비 서버의 `/api/apps/{app}/do
 * **중복 방지**: 같은 기기·같은 번호의 보고가 **60초 안**에 다시 오면 새 행을 만들지 않고 기존 행을 돌려준다(앱 재시도·예비 서버 재전송 대비). 알림도 한 번만 간다.
 * 앱 로그·기기 등록과 마찬가지로 `SERVER_API_KEY` 가 비어 있으면 인증 없이 열린다.
 * 자동 발신 **앱 설정 백업**(공통 표준 7번): `GET|POST|DELETE /api/apps/auto-dialer/settings-backups` — `/data/auto_dialer_settings_backups/auto-dialer/<id>.json`.
+
+## 3-10. 수/발신 문자 API — 수신 문자와 발신 메시지를 한 목록에서
+
+웹 대시보드의 **`수/발신 문자`** 탭(2026-12-13 개편, 예전 `수신 문자`)이 쓰는 API 입니다.
+`sms_inbox` 한 표에 `direction` 칸을 두어 **폰이 받은 문자(inbound)** 와 **서버가 보낸 메시지(outbound)** 를 함께 담습니다.
+
+| 엔드포인트 | 하는 일 |
+|---|---|
+| `GET /api/sms?limit=50&direction=all\|inbound\|outbound&device_id=` | 목록(최신순). 응답 `{messages, count, total, direction, counts:{all,inbound,outbound}}`. `total`·`counts` 는 필터와 무관하게 삭제되지 않은 전체 건수 |
+| `POST /api/sms/{id}/resend` | 텔레그램 다시 전송. 발신 메시지면 부재중 알림이면 원래 알림 본문을, 그 밖에는 저장된 본문을 보낸다 |
+| `DELETE /api/sms/{id}` · `POST /api/sms/delete` | 소프트 삭제(삭제 보관함). 수신·발신 모두 같은 방식 |
+| `GET /api/archive?kind=sms` | 삭제한 문자 보관함(항목에 `direction`·`direction_text` 포함) |
+
+* `sms_inbox.direction` — `inbound`(기본) / `outbound`. **예전 DB는 기동 시 자동으로 칸이 생기고 기존 문자는 모두 `inbound`** 로 채워진다(`app/db.py` `_migrate`).
+* 지금 `outbound` 로 쌓는 것은 **부재중 전화 알림**(텔레그램 본문 그대로)이다. 스케줄로 보낸 문자는 지금까지처럼 `tasks`(대기열·보낸 회수)에 남는다.
+* 대시보드 통계의 `오늘 수신 문자`·`전달 미완료`는 `inbound` 만 센다(`/api/stats` 의 `sms.today`, `sms.outbound_today`, `sms.telegram_issue`).
+* 웹 화면: 탭 이름 `수/발신 문자`, 안쪽 `전체 / 📥 수신 / 📤 발신` 필터, 표에 `구분` 칸(수신·발신 배지), 시각 칸 이름은 필터에 따라 `시각`·`수신 시각`·`발신 시각`.
 
 ## 4. 배포 절차
 

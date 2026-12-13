@@ -4,9 +4,13 @@
 서버로 들어오는 모든 전화번호를 한 가지 표기로 맞춘다.
 
 예) `+821056563939` / `01056563939` / `010 5656 3939` → `010-5656-3939`
+    `15881234` → `1588-1234` (대표번호), `021234567` → `02-123-4567`
 
 앱(PhoneNumberHelper.normalize)과 같은 규칙을 쓴다. 읽을 수 없는 값(SIM 번호 없음,
 "null", 글자 섞인 쓰레기)은 빈 문자열 `""` 로 돌려준다.
+
+표시용(부재중 전화 발신번호 등)으로는 `format_phone()` 을 쓴다 — 정규화할 수 없는
+값("발신번호 표시제한" 같은 글자)은 들어온 그대로 돌려준다.
 """
 from __future__ import annotations
 
@@ -31,6 +35,9 @@ def _format_korean(digits: str) -> str:
         return f"{digits[:4]}-{digits[4:7]}-{digits[7:]}"
     if digits.startswith("050") and length == 12:
         return f"{digits[:4]}-{digits[4:8]}-{digits[8:]}"
+    # 대표번호(1588-1234, 1670-1234, 1899-1234 …): 8자리 · 1로 시작.
+    if length == 8 and digits.startswith("1"):
+        return f"{digits[:4]}-{digits[4:]}"
     if length == 10:
         return f"{digits[:3]}-{digits[3:6]}-{digits[6:]}"
     if length == 11:
@@ -63,9 +70,23 @@ def normalize_phone(raw: str | None) -> str:
     if len(digits) < MIN_DIGITS:
         return ""
 
-    if digits.startswith("0"):
+    # 국내 번호(0으로 시작)와 대표번호(1588‑1234 처럼 1로 시작하는 8자리)는 하이픈 표기로.
+    if digits.startswith("0") or (not has_plus and len(digits) == 8 and digits.startswith("1")):
         return _format_korean(digits)
     return f"+{digits}" if has_plus else digits
+
+
+def format_phone(raw: str | None) -> str:
+    """사람이 읽는 전화번호 표기(하이픈 포함).
+
+    `01012345678` · `+82 10 1234 5678` · `010-1234-5678` → `010-1234-5678`.
+    번호로 읽을 수 없는 값("발신번호 표시제한" 등)은 앞뒤 공백만 지우고 그대로 돌려준다.
+    이미 하이픈이 있어도 숫자만 다시 모아 한 가지 표기로 맞추므로 두 번 적용해도 같다.
+    """
+    value = (raw or "").strip()
+    if not value:
+        return ""
+    return normalize_phone(value) or value
 
 
 def is_phone_key(value: str | None) -> bool:

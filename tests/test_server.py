@@ -2115,7 +2115,7 @@ def test_dashboard_has_sms_view_and_delete_controls(client):
         'id="smsDeleteSelectedBtn"',
         'id="smsDeleteAllBtn"',
         "선택 삭제",
-        "수신문자 전체 삭제",
+        "문자 전체 삭제",
         "/api/sms/delete",
         "deleteSms(",
         "deleteSelectedSms(",
@@ -2356,11 +2356,15 @@ def test_dashboard_sms_tab_has_receiver_number_column(client):
     ):
         assert keyword in html, keyword
 
-    # 수신 문자 표: 체크박스 + 수신시각 + 기기 + 수신번호 + 발신번호 + 내용 + 텔레그램 + 액션
+    # 수/발신 문자 표: 체크박스 + 구분 + 시각 + 기기 + 수신번호 + 발신번호 + 내용 + 텔레그램 + 액션
     header = html.split('id="smsTable"', 1)[1].split("</thead>", 1)[0]
-    assert header.count("</th>") == 8
+    assert header.count("</th>") == 9
+    assert header.index("구분") < header.index("수신 번호")
     assert header.index("수신 번호") < header.index("발신 번호")
-    assert 'emptyRow(8, "수신된 문자가 없습니다.' in html
+    assert "emptyRow(9," in html
+    # 수신/발신 필터 탭
+    for keyword in ('data-smsdir="all"', 'data-smsdir="inbound"', 'data-smsdir="outbound"', "수/발신 문자"):
+        assert keyword in html, keyword
 
     # 기기 표: 상태 + 기기 + 수신번호 + 모델 + 배터리 + 마지막 연결 + 액션
     device_header = html.split('id="devicesTable"', 1)[1].split("</thead>", 1)[0]
