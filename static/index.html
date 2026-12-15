@@ -251,15 +251,34 @@
   .cell-actions{display:flex;gap:6px;flex-wrap:wrap}
   .queue-check{width:16px;height:16px;accent-color:var(--primary);cursor:pointer;vertical-align:middle;margin:0}
 
+  /* 수/발신 문자 목록: 내용 칸만 왼쪽 정렬, 나머지 열·헤더는 모두 가운데 */
+  .sms-toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:12px 18px;border-bottom:1px solid var(--line)}
+  #smsTable th,#smsTable td{text-align:center}
+  #smsTable td.sms-content{text-align:left;width:100%;min-width:220px}
   /* 수신 문자(MMS 사진) */
-  .sms-body{max-width:400px;white-space:pre-wrap;word-break:break-word;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden;cursor:pointer}
-  .sms-body.open{display:block;-webkit-line-clamp:unset;max-height:320px;overflow:auto}
+  .sms-body{white-space:pre-wrap;word-break:break-word;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;cursor:pointer}
+  .sms-body:hover{color:var(--primary)}
+  .sms-when,.sms-num{white-space:nowrap;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.2px;line-height:1.5}
+  .sms-dir{display:inline-flex;align-items:center;justify-content:center;width:27px;height:27px;border-radius:8px;font-size:14px;line-height:1}
+  .sms-dir.in{background:#e9f6ee}
+  .sms-dir.out{background:#fff2dd}
+  /* 문자 상세 모달 */
+  .sms-detail-box{max-width:760px}
+  .sms-detail-head{display:flex;align-items:center;gap:10px;margin-bottom:14px}
+  .sms-detail-head h3{margin:0;font-size:16px}
+  .sms-detail-meta{display:grid;grid-template-columns:auto 1fr;gap:7px 16px;font-size:13px;background:#f7f9fe;border:1px solid var(--line);border-radius:12px;padding:13px 15px;margin:0 0 14px}
+  .sms-detail-meta dt{color:var(--muted);font-weight:600;white-space:nowrap}
+  .sms-detail-meta dd{margin:0;font-weight:600;word-break:break-all}
+  .sms-detail-text{white-space:pre-wrap;word-break:break-word;font-size:15px;line-height:1.75;background:#fff;border:1px solid var(--line);border-radius:12px;padding:14px 16px;max-height:36vh;overflow:auto}
+  .sms-detail-files{margin-top:12px}
+  .sms-detail-files .sms-thumb{width:104px;height:104px}
+  .sms-detail-files .sms-file{max-width:100%}
+  .sms-detail-actions{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:18px}
   .sms-thumbs{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
   .sms-thumb{width:64px;height:64px;object-fit:cover;border-radius:8px;border:1px solid var(--line-strong);background:#f1f4fa;cursor:zoom-in;display:block}
   .sms-thumb:hover{border-color:var(--primary)}
   .sms-file{display:inline-flex;align-items:center;gap:5px;max-width:220px;font-size:11.5px;font-weight:600;color:#33456b;background:#fafbfe;border:1px solid var(--line);border-radius:7px;padding:4px 8px;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .sms-file:hover{border-color:var(--primary);color:var(--primary)}
-  .mms-tag{display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:700;color:#8a5a00;background:#fff4e0;border-radius:6px;padding:2px 7px;margin-left:6px}
   .modal.lightbox .box{max-width:960px;background:#0d1524;color:#fff;padding:18px}
   .modal.lightbox img{display:block;max-width:100%;max-height:72vh;margin:0 auto;border-radius:10px;background:#111a2b}
   .modal.lightbox .lightbox-head{display:flex;align-items:center;gap:10px;margin-bottom:12px}
@@ -660,27 +679,18 @@
     <div class="card">
       <div class="card-head">
         <div><h2>수/발신 문자</h2><div class="sub">폰이 받은 문자와 서버가 보낸 메시지(부재중 전화 알림 등)를 한 곳에서 확인하고, 필요 없는 문자는 삭제할 수 있습니다</div></div>
-        <div class="filters">
-          <span class="badge b-info" id="smsFwdState">전달 상태 확인 중</span>
-          <span class="muted" id="smsTotalLabel" style="font-size:12px"></span>
-          <button class="btn sm" onclick="loadSms()">새로고침</button>
-        </div>
       </div>
-      <div class="card-body" style="padding:12px 18px;border-bottom:1px solid var(--line)">
-        <div class="filters" style="margin-bottom:10px">
-          <button class="chip active" data-smsdir="all" onclick="setSmsDirection(this,'all')">전체<span class="muted" id="smsCountAll"></span></button>
-          <button class="chip" data-smsdir="inbound" onclick="setSmsDirection(this,'inbound')">📥 수신<span class="muted" id="smsCountIn"></span></button>
-          <button class="chip" data-smsdir="outbound" onclick="setSmsDirection(this,'outbound')">📤 발신<span class="muted" id="smsCountOut"></span></button>
-        </div>
-        <div class="btn-row" style="align-items:center">
-          <button class="btn sm danger" id="smsDeleteSelectedBtn" onclick="deleteSelectedSms()" disabled>선택 삭제 (0)</button>
-          <button class="btn sm danger" id="smsDeleteAllBtn" onclick="deleteAllSms()">🗑️ 문자 전체 삭제</button>
-          <span class="spacer"></span>
-          <span class="muted" id="smsDeleteHint" style="font-size:12px">문자를 선택해 삭제할 수 있습니다. 사진은 눌러서 크게 볼 수 있습니다.</span>
-        </div>
+      <div class="sms-toolbar">
+        <button class="chip active" data-smsdir="all" onclick="setSmsDirection(this,'all')">전체<span class="muted" id="smsCountAll"></span></button>
+        <button class="chip" data-smsdir="inbound" onclick="setSmsDirection(this,'inbound')">📥 수신<span class="muted" id="smsCountIn"></span></button>
+        <button class="chip" data-smsdir="outbound" onclick="setSmsDirection(this,'outbound')">📤 발신<span class="muted" id="smsCountOut"></span></button>
+        <span class="spacer"></span>
+        <button class="btn sm danger" id="smsDeleteSelectedBtn" onclick="deleteSelectedSms()" disabled>선택 삭제 (0)</button>
+        <button class="btn sm danger" id="smsDeleteAllBtn" onclick="deleteAllSms()">🗑️ 문자 전체 삭제</button>
+        <button class="btn sm" onclick="loadSms()">새로고침</button>
       </div>
       <div class="table-wrap"><table id="smsTable">
-        <thead><tr><th style="width:36px"><input type="checkbox" id="smsSelectAll" title="현재 목록 전체 선택" onchange="toggleSelectAllSms(this)"></th><th>구분</th><th id="smsTimeHead">시각</th><th>기기</th><th>수신 번호</th><th>발신 번호</th><th>내용 / 사진</th><th>텔레그램</th><th></th></tr></thead>
+        <thead><tr><th style="width:36px"><input type="checkbox" id="smsSelectAll" title="현재 목록 전체 선택" onchange="toggleSelectAllSms(this)"></th><th>구분</th><th id="smsTimeHead">일시</th><th>수신 번호</th><th>발신 번호</th><th>내용 / 사진</th><th></th></tr></thead>
         <tbody></tbody>
       </table></div>
     </div>
@@ -865,6 +875,26 @@
   </div>
 </div>
 
+<div class="modal" id="smsDetailModal">
+  <div class="box wide sms-detail-box">
+    <div class="sms-detail-head">
+      <h3 id="smsDetailTitle">문자 상세</h3>
+      <span id="smsDetailDir" class="badge b-gray">-</span>
+      <span class="spacer"></span>
+      <button class="btn sm ghost" onclick="closeSmsDetail()" title="닫기" aria-label="닫기" style="font-size:18px;line-height:1;padding:4px 10px">×</button>
+    </div>
+    <dl class="sms-detail-meta" id="smsDetailMeta"></dl>
+    <div class="sms-detail-text" id="smsDetailText"></div>
+    <div class="sms-detail-files" id="smsDetailFiles"></div>
+    <div class="sms-detail-actions">
+      <button class="btn sm" onclick="copySmsDetail()">내용 복사</button>
+      <button class="btn sm" id="smsDetailResend">재전송</button>
+      <button class="btn sm danger" id="smsDetailDelete">삭제</button>
+      <button class="btn sm" onclick="closeSmsDetail()">닫기</button>
+    </div>
+  </div>
+</div>
+
 <script>
 /* ------------------------------------------------------------------ */
 /* 상태                                                                */
@@ -880,7 +910,7 @@ const state = {
   visibleTasks: [],
   selectedSms: new Set(),
   visibleSms: [],
-  openSms: new Set(),
+  smsDetailId: null, // 상세 모달로 열어 둔 문자 id (5초 자동 갱신이 지우지 않는다)
   smsTotal: 0,
   smsCounts: { all: 0, inbound: 0, outbound: 0 },
   smsDirection: "all", // 수/발신 문자 필터: all · inbound(수신) · outbound(발신)
@@ -2235,11 +2265,6 @@ function fmtBytes(bytes) {
   return `${(size / 1024 / 1024).toFixed(1)}MB`;
 }
 
-function toggleSmsBody(el, id) {
-  el.classList.toggle("open");
-  if (el.classList.contains("open")) state.openSms.add(Number(id)); else state.openSms.delete(Number(id));
-}
-
 function attachmentPreview(m) {
   const list = m.attachments || [];
   if (!list.length) return "";
@@ -2249,12 +2274,12 @@ function attachmentPreview(m) {
   if (images.length) {
     html += `<div class="sms-thumbs">` + images.map((a) => `
       <img class="sms-thumb" alt="MMS 사진 ${a.index + 1}" title="${esc(a.filename)} · 눌러서 크게 보기"
-           data-att-url="${esc(a.url)}" data-att-name="${esc(a.filename)}" onclick="openSmsPhoto(this)">`).join("") + `</div>`;
+           data-att-url="${esc(a.url)}" data-att-name="${esc(a.filename)}" onclick="event.stopPropagation();openSmsPhoto(this)">`).join("") + `</div>`;
   }
   if (files.length) {
     html += `<div class="sms-thumbs">` + files.map((a) => `
       <button type="button" class="sms-file" title="${esc(a.filename)} 내려받기"
-              data-att-url="${esc(a.url)}" data-att-name="${esc(a.filename)}" onclick="downloadSmsAttachment(this)">📎 ${esc(a.filename)} <span class="muted">(${fmtBytes(a.size)})</span></button>`).join("") + `</div>`;
+              data-att-url="${esc(a.url)}" data-att-name="${esc(a.filename)}" onclick="event.stopPropagation();downloadSmsAttachment(this)">📎 ${esc(a.filename)} <span class="muted">(${fmtBytes(a.size)})</span></button>`).join("") + `</div>`;
   }
   return html;
 }
@@ -2345,12 +2370,6 @@ function updateSmsToolbar() {
     button.textContent = `선택 삭제 (${count})`;
     button.disabled = count === 0;
   }
-  const hint = $("smsDeleteHint");
-  if (hint) {
-    hint.textContent = count
-      ? `${count}건 선택됨 · 삭제하면 목록에서 숨겨지고 사진은 [삭제 보관함]에서 다시 볼 수 있습니다.`
-      : "문자를 선택해 삭제할 수 있습니다. 삭제해도 서버 보관함에 남아 나중에 다시 볼 수 있습니다.";
-  }
   const all = $("smsDeleteAllBtn");
   if (all) all.disabled = !(state.smsCounts && state.smsCounts.all);
 }
@@ -2368,13 +2387,10 @@ function smsDeleteMessage(result) {
 async function loadSms() {
   try {
     const direction = state.smsDirection || "all";
-    const [data, settings] = await Promise.all([api(`/api/sms?limit=100&direction=${encodeURIComponent(direction)}`), api("/api/settings")]);
+    const data = await api(`/api/sms?limit=100&direction=${encodeURIComponent(direction)}`);
     // 기다리는 사이 필터가 바뀌었으면(5초 자동 갱신과 겹침) 이 응답은 버린다 —
     // 다른 구분의 목록이 새 필터 화면에 덮어쓰이지 않게 한다.
     if ((state.smsDirection || "all") !== direction) return;
-    const forward = settings.telegram.sms_forward_enabled && settings.telegram.configured;
-    $("smsFwdState").className = "badge " + (forward ? "b-ok" : "b-warn");
-    $("smsFwdState").textContent = forward ? "텔레그램 전달 중" : "텔레그램 설정 필요";
 
     state.visibleSms = data.messages;
     state.smsTotal = data.total ?? data.messages.length;
@@ -2384,17 +2400,13 @@ async function loadSms() {
     $("smsCountAll").textContent = counts.all ? ` ${counts.all}` : "";
     $("smsCountIn").textContent = counts.inbound ? ` ${counts.inbound}` : "";
     $("smsCountOut").textContent = counts.outbound ? ` ${counts.outbound}` : "";
-    $("smsTotalLabel").textContent = state.smsTotal > data.messages.length
-      ? `최근 ${data.messages.length}건 / ${smsDirectionLabel(direction)} ${state.smsTotal}건`
-      : `${smsDirectionLabel(direction)} ${state.smsTotal}건`;
     updateSmsTableHead();
 
     // 목록이 그대로면(5초 자동 갱신) 다시 그리지 않아 사진 클릭·펼치기가 끊기지 않게 한다.
     const signature = JSON.stringify([direction, data.messages.map((m) => [
       m.id, m.direction, m.received_at, m.device_name, m.device_id, m.sender, m.receiver_number, m.body,
       m.telegram_status, m.telegram_error, m.attachment_count,
-    ])]);
-    const listChanged = signature !== state.smsSignature;
+    ])]);    const listChanged = signature !== state.smsSignature;
     state.smsSignature = signature;
 
     // 목록에서 사라진 문자가 선택에 남지 않게 한다(5초 자동 갱신 대비).
@@ -2407,30 +2419,22 @@ async function loadSms() {
         <tr>
           <td><input type="checkbox" class="queue-check sms-check" ${state.selectedSms.has(m.id) ? "checked" : ""} onchange="toggleSmsSelection(${m.id}, this.checked)"></td>
           <td>${smsDirectionTag(m)}</td>
-          <td class="nowrap mono">${esc(m.received_at_text)}</td>
-          <td><b>${esc(m.device_name)}</b></td>
-          <td class="mono nowrap">${esc(m.receiver_number || "-")}</td>
-          <td class="mono nowrap">${esc(m.sender || "-")}${m.has_mms ? '<span class="mms-tag">📷 MMS</span>' : ""}</td>
-          <td style="max-width:420px">
-            ${m.body ? `<div class="sms-body${state.openSms.has(m.id) ? " open" : ""}" title="눌러서 전체 보기" onclick="toggleSmsBody(this, ${m.id})">${esc(m.body)}</div>` : '<span class="muted">(내용 없음)</span>'}
+          <td class="sms-when">${smsWhenLines(m.received_at_text)}</td>
+          <td class="sms-num">${smsPhoneLines(m.receiver_number)}</td>
+          <td class="sms-num">${smsPhoneLines(m.sender)}</td>
+          <td class="sms-content">
+            ${m.body ? `<div class="sms-body" title="눌러서 크게 보기" onclick="openSmsDetail(${m.id})">${esc(m.body)}</div>` : `<span class="muted" style="cursor:pointer" onclick="openSmsDetail(${m.id})">(내용 없음)</span>`}
             ${attachmentPreview(m)}
           </td>
-          <td>${statusBadge(TG_STATUS, m.telegram_status)}${m.telegram_error ? `<div class="muted" style="font-size:11px;margin-top:3px">${esc(m.telegram_error)}</div>` : ""}</td>
-          <td><div class="cell-actions"><button class="btn sm" onclick="resendSms(${m.id})">다시 전송</button><button class="btn sm danger" onclick="deleteSms(${m.id})">삭제</button></div></td>
+          <td><div class="cell-actions" style="justify-content:center"><button class="btn sm" onclick="resendSms(${m.id})">재전송</button><button class="btn sm danger" onclick="deleteSms(${m.id})">삭제</button></div></td>
         </tr>`).join("")
-        : emptyRow(9, smsEmptyText(direction), direction === "outbound" ? "📤" : "📨");
+        : emptyRow(7, smsEmptyText(direction), direction === "outbound" ? "📤" : "📨");
       hydrateSmsThumbs();
     }
 
     updateSmsToolbar();
     syncSmsSelectAllState();
   } catch (e) { toast(e.message, "err"); }
-}
-
-function smsDirectionLabel(direction) {
-  if (direction === "inbound") return "수신";
-  if (direction === "outbound") return "발신";
-  return "전체";
 }
 
 function smsEmptyText(direction) {
@@ -2441,13 +2445,88 @@ function smsEmptyText(direction) {
 
 function smsDirectionTag(m) {
   return m.direction === "outbound"
-    ? '<span class="type-tag" style="background:#fff4e0;color:#8a5a00">📤 발신</span>'
-    : '<span class="type-tag t-sms">📥 수신</span>';
+    ? '<span class="sms-dir out" title="발신">📤</span>'
+    : '<span class="sms-dir in" title="수신">📥</span>';
 }
 
 function updateSmsTableHead() {
   const head = $("smsTimeHead");
-  if (head) head.textContent = state.smsDirection === "outbound" ? "발신 시각" : state.smsDirection === "inbound" ? "수신 시각" : "시각";
+  if (head) head.textContent = state.smsDirection === "outbound" ? "발신 일시" : state.smsDirection === "inbound" ? "수신 일시" : "일시";
+}
+
+/* --- 목록 셀 2줄 표기 ------------------------------------------------ */
+// 2026-12-15 13:40:02 → 날짜 줄 + 시간 줄
+function smsWhenLines(text) {
+  const value = (text || "").trim();
+  if (!value || value === "-") return '<span class="muted">-</span>';
+  const parts = value.split(/\s+/);
+  if (parts.length < 2) return esc(value);
+  return `${esc(parts[0])}<br>${esc(parts.slice(1).join(" "))}`;
+}
+
+// 010-5656-3939 → `010-5656` / `-3939`, 1544-1000 → `1544` / `-1000`
+// 하이픈이 없는 값("발신번호 표시제한" 같은 글자)은 그대로 한 줄로 보여 준다.
+function smsPhoneLines(raw) {
+  const value = (raw || "").trim();
+  if (!value || value === "-") return '<span class="muted">-</span>';
+  const cut = value.lastIndexOf("-");
+  if (cut <= 0 || cut === value.length - 1) return esc(value);
+  return `${esc(value.slice(0, cut))}<br>${esc(value.slice(cut))}`;
+}
+
+/* --- 문자 상세 모달 -------------------------------------------------- */
+function openSmsDetail(id) {
+  const m = (state.visibleSms || []).find((item) => item.id === Number(id));
+  if (!m) return;
+  state.smsDetailId = m.id;
+  const outbound = m.direction === "outbound";
+  $("smsDetailTitle").textContent = outbound ? "발신 문자 상세" : "수신 문자 상세";
+  const dir = $("smsDetailDir");
+  dir.className = "badge " + (outbound ? "b-warn" : "b-ok");
+  dir.textContent = outbound ? "📤 발신" : "📥 수신";
+
+  const telegram = statusBadge(TG_STATUS, m.telegram_status);
+  const error = m.telegram_error ? `<div class="muted" style="font-size:11.5px;margin-top:4px;font-weight:500">${esc(m.telegram_error)}</div>` : "";
+  $("smsDetailMeta").innerHTML = `
+    <dt>일시</dt><dd>${esc(m.received_at_text || "-")}</dd>
+    <dt>수신 번호</dt><dd>${esc(m.receiver_number || "-")}</dd>
+    <dt>발신 번호</dt><dd>${esc(m.sender || "-")}</dd>
+    <dt>기기</dt><dd>${esc(m.device_name || m.device_id || "-")}</dd>
+    <dt>텔레그램</dt><dd id="smsDetailTelegram">${telegram}${error}</dd>`;
+
+  $("smsDetailText").textContent = m.body || "(내용 없음)";
+  $("smsDetailFiles").innerHTML = attachmentPreview(m);
+  hydrateSmsThumbs("#smsDetailModal");
+
+  $("smsDetailResend").onclick = () => resendSms(m.id);
+  $("smsDetailDelete").onclick = () => deleteSms(m.id);
+  $("smsDetailModal").classList.add("show");
+}
+
+function closeSmsDetail() {
+  state.smsDetailId = null;
+  $("smsDetailModal").classList.remove("show");
+  $("smsDetailText").textContent = "";
+  $("smsDetailFiles").innerHTML = "";
+}
+
+async function copySmsDetail() {
+  const m = (state.visibleSms || []).find((item) => item.id === state.smsDetailId);
+  const text = m ? (m.body || "") : "";
+  if (!text) { toast("복사할 내용이 없습니다.", "err"); return; }
+  try {
+    await navigator.clipboard.writeText(text);
+    toast("문자 내용을 복사했습니다.", "ok");
+  } catch (e) {
+    // 클립보드 권한이 없으면 본문을 골라 두어 직접 복사할 수 있게 한다.
+    const box = $("smsDetailText");
+    const range = document.createRange();
+    range.selectNodeContents(box);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    toast("본문을 선택했습니다. Ctrl+C 로 복사하세요.", "ok");
+  }
 }
 
 function setSmsDirection(button, direction) {
@@ -2462,6 +2541,14 @@ async function resendSms(id) {
   try {
     const result = await api(`/api/sms/${id}/resend`, { method: "POST" });
     toast(result.ok ? "텔레그램으로 전송했습니다." : ("전송 실패: " + (result.error || "")), result.ok ? "ok" : "err");
+    // 상세 창을 열어 둔 채로 재전송해도 전달 상태가 바로 보이게 한다.
+    if (state.smsDetailId === Number(id)) {
+      const cell = $("smsDetailTelegram");
+      if (cell) {
+        cell.innerHTML = statusBadge(TG_STATUS, result.ok ? "sent" : "failed") +
+          (!result.ok && result.error ? `<div class="muted" style="font-size:11.5px;margin-top:4px;font-weight:500">${esc(result.error)}</div>` : "");
+      }
+    }
     loadSms();
   } catch (e) { toast(e.message, "err"); }
 }
@@ -2473,6 +2560,7 @@ async function deleteSms(id) {
   try {
     const result = await api(`/api/sms/${id}`, { method: "DELETE" });
     state.selectedSms.delete(Number(id));
+    if (state.smsDetailId === Number(id)) closeSmsDetail();
     resetSmsBlobCache();
     toast(smsDeleteMessage(result), "ok");
     loadSms();
@@ -2809,8 +2897,12 @@ function startAutoRefresh() {
     deviceModal.addEventListener("click", (ev) => { if (ev.target === deviceModal) closeDeviceEdit(); });
   }
   document.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape") { closeSmsPhoto(); closeDeviceEdit(); }
+    if (ev.key === "Escape") { closeSmsDetail(); closeSmsPhoto(); closeDeviceEdit(); }
   });
+  const smsDetailModal = $("smsDetailModal");
+  if (smsDetailModal) {
+    smsDetailModal.addEventListener("click", (ev) => { if (ev.target === smsDetailModal) closeSmsDetail(); });
+  }
   if (hash && document.getElementById("pane-" + hash)) {
     document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === hash));
     document.querySelectorAll(".tabpane").forEach((p) => p.classList.toggle("active", p.id === "pane-" + hash));

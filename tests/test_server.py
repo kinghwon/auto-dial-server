@@ -2356,12 +2356,13 @@ def test_dashboard_sms_tab_has_receiver_number_column(client):
     ):
         assert keyword in html, keyword
 
-    # 수/발신 문자 표: 체크박스 + 구분 + 시각 + 기기 + 수신번호 + 발신번호 + 내용 + 텔레그램 + 액션
+    # 수/발신 문자 표: 체크박스 + 구분 + 일시 + 수신번호 + 발신번호 + 내용/사진 + 액션 (7열)
     header = html.split('id="smsTable"', 1)[1].split("</thead>", 1)[0]
-    assert header.count("</th>") == 9
+    assert header.count("</th>") == 7
     assert header.index("구분") < header.index("수신 번호")
     assert header.index("수신 번호") < header.index("발신 번호")
-    assert "emptyRow(9," in html
+    assert header.index("발신 번호") < header.index("내용 / 사진")
+    assert "emptyRow(7," in html
     # 수신/발신 필터 탭
     for keyword in ('data-smsdir="all"', 'data-smsdir="inbound"', 'data-smsdir="outbound"', "수/발신 문자"):
         assert keyword in html, keyword
@@ -2370,6 +2371,116 @@ def test_dashboard_sms_tab_has_receiver_number_column(client):
     device_header = html.split('id="devicesTable"', 1)[1].split("</thead>", 1)[0]
     assert device_header.count("</th>") == 7
     assert 'emptyRow(7, "등록된 기기가 없습니다.' in html
+
+
+def test_dashboard_sms_list_revamp_and_detail_modal(client):
+    """수/발신 문자 목록 개편 — 윗줄 정리·한 줄 도구줄·7열·아이콘 구분·2줄 표기·상세 모달."""
+    html = client.get("/").text
+
+    # 1) 상단 윗줄: 제목·부제만. 텔레그램 전달 배지·전체 건수·새로고침은 없앴다.
+    assert 'id="smsFwdState"' not in html
+    assert 'id="smsTotalLabel"' not in html
+    pane = html.split('id="pane-sms"', 1)[1].split('id="smsTable"', 1)[0]
+    head = pane.split('class="sms-toolbar"', 1)[0]
+    assert "수/발신 문자" in head
+    assert "새로고침" not in head
+
+    # 2) 필터와 삭제·새로고침 버튼이 같은 줄(같은 도구줄)에 있고, 안내 문구는 없앴다.
+    toolbar = pane.split('class="sms-toolbar"', 1)[1]
+    for keyword in (
+        'data-smsdir="all"',
+        'data-smsdir="inbound"',
+        'data-smsdir="outbound"',
+        'id="smsDeleteSelectedBtn"',
+        'id="smsDeleteAllBtn"',
+        "새로고침",
+        'loadSms()',
+    ):
+        assert keyword in toolbar, keyword
+    assert toolbar.index('data-smsdir="all"') < toolbar.index('id="smsDeleteSelectedBtn"')
+    assert 'id="smsDeleteHint"' not in html
+    assert "문자를 선택해 삭제할 수 있습니다" not in html
+
+    # 3) 열: 기기·텔레그램 없음, '시각' → '일시', 구분은 아이콘 배지, MMS 표시 없음
+    header = html.split('id="smsTable"', 1)[1].split("</thead>", 1)[0]
+    assert "기기" not in header
+    assert "텔레그램" not in header
+    assert 'id="smsTimeHead">일시<' in html
+    assert "발신 시각" not in html and "수신 시각" not in html
+    assert ">📷 MMS<" not in html
+    assert "mms-tag" not in html
+    assert 'class="sms-dir in"' in html and 'class="sms-dir out"' in html
+
+    # 4) 2줄 표기 도우미(일시·수신번호·발신번호)와 버튼 문구
+    assert "function smsWhenLines(" in html
+    assert "function smsPhoneLines(" in html
+    assert "smsWhenLines(m.received_at_text)" in html
+    assert "smsPhoneLines(m.receiver_number)" in html
+    assert "smsPhoneLines(m.sender)" in html
+    assert "다시 전송" not in html
+    assert ">재전송</button>" in html
+
+    # 5) 정렬: 내용 칸만 왼쪽, 나머지 열과 모든 헤더는 가운데
+    assert "#smsTable th,#smsTable td{text-align:center}" in html
+    assert "#smsTable td.sms-content{text-align:left" in html
+    # 내용 칸 폭 제한(400px/420px)을 풀었다
+    assert ".sms-body{max-width:400px" not in html
+    assert 'max-width:420px' not in html.split('id="smsTable"', 1)[1].split("</table>", 1)[0]
+
+    # 6) 문자 상세 모달
+    for keyword in (
+        'id="smsDetailModal"',
+        "openSmsDetail(",
+        "closeSmsDetail()",
+        "copySmsDetail()",
+        "내용 복사",
+        'id="smsDetailResend"',
+        'id="smsDetailDelete"',
+        "수신 문자 상세",
+        "발신 문자 상세",
+        "state.smsDetailId",
+        'id="smsDetailMeta"',
+        'id="smsDetailText"',
+        'id="smsDetailFiles"',
+    ):
+        assert keyword in html, keyword
+    # 모달은 5초 자동 갱신(loadSms)이 건드리지 않는다 — 목록을 다시 그릴 때만 손댄다.
+    load_sms = html.split("async function loadSms()", 1)[1].split("function smsEmptyText", 1)[0]
+    assert "closeSmsDetail()" not in load_sms
+    assert "smsDetailModal" not in load_sms
+
+
+def test_sms_list_shows_hyphenated_sender_even_for_representative_numbers(client):
+    """15441000 같은 8자리 대표번호도 목록에서 1544-1000 으로 보여 준다(예전 기록 포함)."""
+    client.post("/api/devices", json={"device_id": "010-9000-0131", "name": "C폰", "phone_number": "010-9000-0131"})
+    for sender in ("15441000", "010-5656-3939"):
+        response = client.post(
+            "/api/sms/incoming",
+            json={"device_id": "010-9000-0131", "sender": sender, "body": f"발신번호 {sender}", "receiver_number": "01090000131"},
+        )
+        assert response.status_code == 200, response.text
+
+    messages = client.get("/api/sms").json()["messages"]
+    senders = [m["sender"] for m in messages]
+    assert senders == ["010-5656-3939", "1544-1000"]
+    # 저장된 원본 값은 건드리지 않는다(보여 줄 때만 정리한다).
+    conn = _conn()
+    stored = [row["sender"] for row in conn.execute("SELECT sender FROM sms_inbox ORDER BY id")]
+    conn.close()
+    assert stored == ["15441000", "010-5656-3939"]
+    # 수신 번호도 숫자만 저장돼 있어도 하이픈 표기로 내려온다.
+    assert {m["receiver_number"] for m in messages} == {"010-9000-0131"}
+
+
+def test_sms_list_keeps_unreadable_sender_text(client):
+    """번호가 아닌 값("발신번호 표시제한")은 목록에서도 그대로 보여 준다."""
+    client.post("/api/devices", json={"device_id": "010-9000-0132", "name": "D폰", "phone_number": "010-9000-0132"})
+    client.post(
+        "/api/sms/incoming",
+        json={"device_id": "010-9000-0132", "sender": "발신번호 표시제한", "body": "익명 문자"},
+    )
+    message = client.get("/api/sms").json()["messages"][0]
+    assert message["sender"] == "발신번호 표시제한"
 
 
 # --------------------------------------------------------------------------

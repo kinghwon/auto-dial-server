@@ -514,13 +514,15 @@ def sms_dict(row: sqlite3.Row, device_phones: dict[str, str] | None = None) -> d
     direction = (_row_value(row, "direction") or "inbound")
     if direction not in ("inbound", "outbound"):
         direction = "inbound"
+    # 보이는 번호는 한 가지 표기(1544-1000 · 010-5656-3939)로 — 예전에 숫자만 저장된 기록도 같이 정리된다.
+    sender = format_phone(row["sender"]) or (row["sender"] or "")
     return {
         "id": row["id"],
         "device_id": row["device_id"],
         "direction": direction,
         "direction_text": "발신" if direction == "outbound" else "수신",
-        "sender": row["sender"],
-        "receiver_number": receiver_number,
+        "sender": sender,
+        "receiver_number": format_phone(receiver_number) or receiver_number,
         "body": row["body"],
         "received_at": row["received_at"],
         "received_at_text": local_str(row["received_at"], "%Y-%m-%d %H:%M:%S") if row["received_at"] else "-",
