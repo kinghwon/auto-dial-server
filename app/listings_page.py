@@ -113,8 +113,6 @@ HTML = """<!DOCTYPE html>
   textarea{resize:vertical;line-height:1.55}
   label.fld{display:flex;flex-direction:column;gap:3px;min-width:0}
   label.fld > span{font-size:11.5px;font-weight:700;color:var(--muted);letter-spacing:.1px}
-  label.fld .two{display:flex;gap:6px;min-width:0}
-  label.fld .two input{min-width:0}
   .btn{background:#fff;border:1px solid var(--line-strong);color:#3c4a60;padding:8px 13px;border-radius:9px;font-weight:700}
   .btn:hover{border-color:#b9c5d8;color:var(--text)}
   .btn.primary{background:var(--primary);border-color:var(--primary);color:#fff}
@@ -265,9 +263,8 @@ HTML = """<!DOCTYPE html>
               </div>
               <div class="gen-info" id="lookupInfo" style="min-height:0"></div>
             </div>
-            <label class="fld"><span>동 / 호수</span>
-              <div class="two"><input name="dong_name" id="dong_name" placeholder="없으면 비움 (예: 103)"><input name="ho_name" id="ho_name" placeholder="예: 301"></div>
-            </label>
+            <label class="fld"><span>동</span><input name="dong_name" id="dong_name" placeholder="없으면 비움 (예: 103)"></label>
+            <label class="fld"><span>호수</span><input name="ho_name" id="ho_name" placeholder="예: 301"></label>
             <label class="fld"><span>해당층</span><input name="floor" id="floor" placeholder="3 (반지하·옥탑도 그대로)"></label>
             <label class="fld"><span>총층수</span><input name="total_floors" id="total_floors" placeholder="5"></label>
             <label class="fld"><span>방향</span><select name="direction" id="direction">__DIRECTIONS__</select></label>
