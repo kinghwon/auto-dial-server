@@ -12,7 +12,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from app import config, db, listings_auth
+from app import config, db, listing_lookup, listings_auth
 from app.main import app
 
 # 테스트 전용 비밀번호(실제 매물장 비밀번호가 아니다 — 테스트는 이 값을 스스로 정해 쓴다).
@@ -63,6 +63,10 @@ def isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "MEDIA_DIR", tmp_path / "media")
     monkeypatch.setattr(config, "LISTING_PHOTO_DIR", tmp_path / "media" / "listings")
     monkeypatch.setattr(config, "LISTINGS_AUTH_PATH", tmp_path / "listings_auth.json")
+    # 공공데이터 인증키는 테스트에서 늘 직접 넣고 뺀다(실서버 키를 건드리지 않는다).
+    monkeypatch.setattr(config, "LISTINGS_DATA_GO_KR_KEY_PATH", tmp_path / "data_go_kr_key")
+    monkeypatch.delenv("DATA_GO_KR_API_KEY", raising=False)
+    listing_lookup.reset_caches()
     # 테스트에서는 PBKDF2 반복을 줄여 빠르게 돈다(실서버는 260,000회).
     monkeypatch.setattr(config, "LISTINGS_AUTH_ITERATIONS", 1000)
     monkeypatch.setattr(config, "SCHEDULER_ENABLED", False)
@@ -884,3 +888,196 @@ def test_change_password_keeps_current_session(anon_client: TestClient):
     assert changed.status_code == 200
     assert anon_client.get("/api/listings").status_code == 200
     assert anon_client.get("/api/listings/auth/status").json()["authenticated"] is True
+
+
+# --------------------------------------------------------------------------
+# 주소 → 건축HUB 건축물대장·지역지구구역 자동 조회 (`/api/listings/lookup-address`)
+# --------------------------------------------------------------------------
+TITLE_ITEM = {
+    "sigunguCd": "11200",
+    "bjdongCd": "10600",
+    "platGbCd": "0",
+    "bun": "0049",
+    "ji": "0000",
+    "dongNm": "103동",
+    "mainPurpsCdNm": "제2종근린생활시설",
+    "grndFlrCnt": "5",
+    "ugrndFlrCnt": "1",
+    "useAprDay": "20150302",
+    "platArea": "182.4",
+    "archArea": "95.2",
+    "totArea": "420.5",
+    "rideUseElvtCnt": "1",
+    "emgenUseElvtCnt": "0",
+    "indrAutoUtcnt": "0",
+    "oudrAutoUtcnt": "1",
+    "indrMechUtcnt": "0",
+    "oudrMechUtcnt": "0",
+    "violtBuldYn": "N",
+}
+AREA_ITEMS = [
+    {"exposPubuseGbCdNm": "전유", "area": "39.6", "dongNm": "103", "hoNm": "701", "flrNo": "7"},
+    {"exposPubuseGbCdNm": "공용", "area": "12.7", "dongNm": "103", "hoNm": "701", "flrNo": "7"},
+]
+JIJIGU_ITEMS = [{"jijiguCdNm": "제2종일반주거지역"}, {"jijiguCdNm": "지구단위계획구역"}]
+
+
+def _fake_buildhub(monkeypatch, *, title=None, recap=None, area=None, jijigu=None, codes=None, key="test-key"):
+    """건축HUB 응답을 흉내 낸다(실제 인터넷으로 나가지 않는다)."""
+    monkeypatch.setenv("DATA_GO_KR_API_KEY", key)
+    calls: list[str] = []
+    code_list = list(codes or ["00"])
+
+    def fake_get(url, timeout=8.0):
+        calls.append(url)
+        result_code = code_list.pop(0) if len(code_list) > 1 else code_list[0]
+        items: list = []
+        if result_code == "00":
+            if "getBrTitleInfo" in url:
+                items = list(title or [])
+            elif "getBrRecapTitleInfo" in url:
+                items = list(recap or [])
+            elif "getBrExposPubuseAreaInfo" in url:
+                items = list(area or [])
+            elif "getBrJijiguInfo" in url:
+                items = list(jijigu or [])
+        body = {
+            "response": {
+                "header": {
+                    "resultCode": result_code,
+                    "resultMsg": "NORMAL SERVICE." if result_code == "00" else "SERVICE_KEY_IS_NOT_REGISTERED_ERROR",
+                },
+                "body": {"items": {"item": items} if items else "", "totalCount": len(items)},
+            }
+        }
+        return 200, json.dumps(body)
+
+    monkeypatch.setattr(listing_lookup, "_http_get", fake_get)
+    return calls
+
+
+def test_address_parser_reads_jibun():
+    parsed = listing_lookup.parse_address("서울 성동구 사근동 49")
+    assert parsed["sigunguCd"] == "11200"
+    assert parsed["bjdongCd"] == "10600"  # 사근동
+    assert (parsed["bun"], parsed["ji"], parsed["platGbCd"]) == ("0049", "0000", "0")
+
+    mountain = listing_lookup.parse_address("경기도 포천시 가산면 마산리 산 12-3")
+    assert mountain["sigunguCd"] == "41650"
+    assert mountain["platGbCd"] == "1"
+    assert (mountain["bun"], mountain["ji"]) == ("0012", "0003")
+
+
+def test_address_parser_rejects_road_name_and_missing_jibun():
+    with pytest.raises(listing_lookup.LookupError_) as road:
+        listing_lookup.parse_address("서울 성동구 사근동길 49")
+    assert "도로명" in road.value.message
+
+    with pytest.raises(listing_lookup.LookupError_) as no_bun:
+        listing_lookup.parse_address("서울 강남구 역삼동")
+    assert "번지" in no_bun.value.message
+
+
+def test_lookup_requires_password(anon_client: TestClient):
+    response = anon_client.post(
+        "/api/listings/lookup-address", json={"address": "서울 성동구 사근동 49"}
+    )
+    assert response.status_code == 401
+
+
+def test_lookup_without_api_key_explains_how_to_set(client: TestClient):
+    response = client.post("/api/listings/lookup-address", json={"address": "서울 성동구 사근동 49"})
+    assert response.status_code == 503
+    detail = response.json()["detail"]
+    assert "DATA_GO_KR_API_KEY" in detail
+    assert "data_go_kr_key" in detail
+
+
+def test_lookup_returns_fields_and_records(client: TestClient, monkeypatch):
+    calls = _fake_buildhub(
+        monkeypatch, title=[TITLE_ITEM], area=AREA_ITEMS, jijigu=JIJIGU_ITEMS
+    )
+    response = client.post(
+        "/api/listings/lookup-address",
+        json={"address": "서울 성동구 사근동 49", "dong_ho": "103동 701호"},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ok"] is True
+    assert body["jibun"] == "사근동 49"
+    assert body["codes"] == {
+        "sigunguCd": "11200",
+        "bjdongCd": "10600",
+        "platGbCd": "0",
+        "bun": "0049",
+        "ji": "0000",
+    }
+    fields = body["fields"]
+    assert fields["approval_date"] == "2015-03-02"
+    assert fields["total_floors"] == "5"
+    assert fields["exclusive_area"] == 39.6
+    assert fields["supply_area"] == 420.5
+    assert fields["parking"] == "1대"
+    assert fields["elevator"] == "있음"
+    assert fields["is_illegal_building"] == "no"
+    records = body["records"]
+    assert records["building"]["main_use"] == "제2종근린생활시설"
+    assert records["building"]["exclusive_area"] == "39.6㎡"
+    assert records["building"]["common_area"] == "12.7㎡"
+    assert records["land_use"]["zone"] == "제2종일반주거지역"
+    assert records["land_use"]["district"] == "지구단위계획구역"
+    assert "제2종근린생활시설" in body["summary"]
+    # 주소가 법정동코드로 바뀌어 실제 건축HUB 주소로 호출됐는지
+    assert any("sigunguCd=11200" in url and "bjdongCd=10600" in url for url in calls)
+    assert any("getBrExposPubuseAreaInfo" in url and "hoNm=701" in url for url in calls)
+
+
+def test_lookup_falls_back_to_recap_title(client: TestClient, monkeypatch):
+    recap = dict(TITLE_ITEM)
+    recap.pop("dongNm")
+    _fake_buildhub(monkeypatch, title=[], recap=[recap], jijigu=[])
+    response = client.post("/api/listings/lookup-address", json={"address": "서울 성동구 사근동 49"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+    assert any("총괄표제부" in warning for warning in body["warnings"])
+
+
+def test_lookup_without_data_says_so(client: TestClient, monkeypatch):
+    _fake_buildhub(monkeypatch, title=[], recap=[], jijigu=[])
+    response = client.post("/api/listings/lookup-address", json={"address": "서울 성동구 사근동 999"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is False
+    assert body["summary"] == "건축물대장 자료 없음"
+
+
+def test_lookup_reports_unregistered_key(client: TestClient, monkeypatch):
+    _fake_buildhub(monkeypatch, codes=["30"])
+    response = client.post("/api/listings/lookup-address", json={"address": "서울 성동구 사근동 49"})
+    assert response.status_code == 502
+    assert "등록돼 있지 않습니다" in response.json()["detail"]
+
+
+def test_lookup_retries_encoded_key(client: TestClient, monkeypatch):
+    # 활용가이드의 'Encoding' 키(이미 %로 인코딩된 값)를 그대로 붙여 넣은 경우
+    calls = _fake_buildhub(
+        monkeypatch, title=[TITLE_ITEM], codes=["30", "00"], jijigu=[], key="abc%2Bdef%3D%3D"
+    )
+    response = client.post("/api/listings/lookup-address", json={"address": "서울 성동구 사근동 49"})
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
+    # 인증키 두 형식(디코딩/인코딩)을 차례로 시도한다.
+    assert len(calls) >= 2
+    assert calls[0].split("serviceKey=")[1].split("&")[0] != calls[1].split("serviceKey=")[1].split("&")[0]
+
+
+def test_lookup_uses_key_file_when_env_missing(client: TestClient, monkeypatch):
+    path = config.LISTINGS_DATA_GO_KR_KEY_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("file-key-value\n", encoding="utf-8")
+    calls = _fake_buildhub(monkeypatch, title=[TITLE_ITEM], jijigu=[], key="")
+    monkeypatch.delenv("DATA_GO_KR_API_KEY", raising=False)
+    response = client.post("/api/listings/lookup-address", json={"address": "서울 성동구 사근동 49"})
+    assert response.status_code == 200
+    assert any("serviceKey=file-key-value" in url for url in calls)

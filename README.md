@@ -28,7 +28,7 @@ cd projects/auto-dial-server-repo
 테스트:
 
 ```bash
-.venv/bin/python -m pytest        # 503개 (2026-12-17 기준, 날짜 의존 test_end_date_created_and_returned 1건 제외)
+.venv/bin/python -m pytest        # 513개 (2026-12-17 기준, 날짜 의존 test_end_date_created_and_returned 1건 제외)
 ```
 
 ## 3. 예비 서버(Render) 이중화 구조
@@ -226,6 +226,9 @@ curl -s https://168.110.24.43.sslip.io/api/health
 | `LISTINGS_SESSION_DAYS` | `30` | 매물장 로그인 쿠키 유지 기간(일) |
 | `LISTINGS_AUTH_ITERATIONS` | `260000` | PBKDF2 반복 횟수(새 비밀번호를 만들 때) |
 | `LISTINGS_INITIAL_PASSWORD_HASH` | (내장 해시) | 처음 비밀번호 해시를 바꿔 끼울 때(평문 아님) |
+| `DATA_GO_KR_API_KEY` | (빈 값) | 공공데이터포털 인증키(건축HUB 건축물대장). 없으면 `{DATA_DIR}/data_go_kr_key` 파일을 읽는다 |
+| `LISTINGS_DATA_GO_KR_KEY_PATH` | `/data/data_go_kr_key` | 인증키 파일 경로(한 줄) |
+| `LISTINGS_LOOKUP_TIMEOUT_SEC` | `8` | 건축물대장 조회 응답 대기(초) |
 
 ## 5-1. 매물장 비밀번호 잠금 (`app/listings_auth.py`, 2026-12-17)
 
@@ -247,6 +250,28 @@ curl -s https://168.110.24.43.sslip.io/api/health
 curl -s -o /dev/null -w '%{http_code}\n' https://168.110.24.43.sslip.io/api/listings
 # 헤더로 인증
 curl -s -o /dev/null -w '%{http_code}\n' https://168.110.24.43.sslip.io/api/listings -H "X-Listings-Password: <비밀번호>"
+```
+
+## 5-2. 주소 → 건축물대장 자동 조회 (`app/listing_lookup.py`, 2026-12-17)
+
+매물장에서 주소를 적고 **`🔍 건축물·토지 조회` 버튼을 눌렀을 때만** 공공데이터를 부른다
+(저장할 때 자동으로 부르지 않아 호출 한도를 아낀다).
+
+- `POST /api/listings/lookup-address` `{"address": "서울 성동구 사근동 49", "dong_ho": "103동 701호"}`
+- 주소 → 법정동코드는 행정안전부 **법정동코드 전체자료**(2026-11-25 판)를 `app/data/legal_dong_codes.json.gz`(151KB)로
+  담아 두고 네트워크 없이 찾는다(전국 시군구 269 · 동·리 20,276).
+- 부르는 오퍼레이션: `getBrTitleInfo`(표제부) · `getBrRecapTitleInfo`(총괄표제부, 표제부가 빌 때) ·
+  `getBrExposPubuseAreaInfo`(전유·공용면적, 동/호수 있을 때) · `getBrJijiguInfo`(용도지역·지구·구역).
+- 돌러주는 값: `fields`(매물의 빈 칸 — 사용승인일·총층수·전용/공급면적·주차·엘리베이터·위반건축물),
+  `records`(공적장부 4종 중 건축물대장·토지이용계획 요약), `summary`, `warnings`.
+- 인증키: `DATA_GO_KR_API_KEY` 환경변수 또는 `{DATA_DIR}/data_go_kr_key`(한 줄). 없으면 503 + 넣는 방법 안내.
+  활용가이드의 **Encoding/Decoding 키** 어느 쪽이든 동작(두 형식을 차례로 시도).
+- 도로명 주소(`사근동길 49`)는 지번을 알 수 없어 422 + "지번으로 적어 주세요" 안내.
+
+```bash
+# 인증키 넣기(서비스 사용자 ubuntu 로 — root 로 만들면 서비스가 읽지 못한다)
+printf '%s\n' '<공공데이터포털 인증키>' > /data/data_go_kr_key && chmod 600 /data/data_go_kr_key
+sudo systemctl restart auto-dial-server
 ```
 
 ## 6. Gmail 인증번호(OTP) → 텔레그램

@@ -41,7 +41,7 @@ from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from . import config, db, listing_ad, listing_photos, listing_records, listings_auth
+from . import config, db, listing_ad, listing_lookup, listing_photos, listing_records, listings_auth
 from .timeutil import now_iso
 
 logger = logging.getLogger("auto-dialer.listings")
@@ -871,6 +871,13 @@ class ResetConfirmIn(BaseModel):
     new_password: str = Field(default="", max_length=200)
 
 
+class LookupAddressIn(BaseModel):
+    """주소 자동 조회 입력(주소 + 동/호수)."""
+
+    address: str = Field(default="", max_length=300)
+    dong_ho: str = Field(default="", max_length=60)
+
+
 # 로그인 실패가 잠긴 횟수 — 같은 주소에서 10분에 10번 넘게 틀리면 잠시 막는다.
 LOGIN_FAIL_WINDOW_SEC = 600
 LOGIN_FAIL_LIMIT = 10
@@ -1051,6 +1058,23 @@ def ad_check_payload(payload: ListingIn) -> dict:
     result = ad_check(data)
     result["draft"] = True
     return result
+
+
+@protected.post("/lookup-address")
+def lookup_address(payload: LookupAddressIn) -> dict:
+    """주소로 공공데이터를 조회한다(건축HUB 건축물대장 + 지역지구구역).
+
+    `🔍 건축물·토지 조회` 버튼을 눌렀을 때만 부른다(저장할 때 자동으로 부르지 않는다).
+    돌려준 `fields` 는 매물의 빈 칸을, `records` 는 공적장부 4종 요약 칸을 채우는 값이다.
+    인증키가 없거나 주소를 해석하지 못하면 그 이유를 담은 4xx·5xx 로 답한다.
+    """
+    address = (payload.address or "").strip()
+    if not address:
+        raise HTTPException(status_code=422, detail="주소를 먼저 적어 주세요.")
+    try:
+        return listing_lookup.lookup_address(address, (payload.dong_ho or "").strip())
+    except listing_lookup.LookupError_ as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
 
 class GenerateAdIn(ListingIn):

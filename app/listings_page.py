@@ -213,7 +213,6 @@ HTML = """<!DOCTYPE html>
       <span class="conn" id="conn"><i></i><span id="connText">서버 확인 중</span></span>
       <a href="#" id="btnPw">🔑 비밀번호 변경</a>
       <a href="#" id="btnLogout">로그아웃</a>
-      <a href="/">대시보드</a>
     </div>
   </div>
 </header>
@@ -256,7 +255,14 @@ HTML = """<!DOCTYPE html>
             <label class="fld"><span>매물 종류</span><select name="listing_type" id="listing_type">__LISTING_TYPES__</select></label>
             <label class="fld"><span>거래 형태</span><select name="trade_type" id="trade_type">__TRADE_TYPES__</select></label>
 
-            <label class="fld s2"><span>소재지 주소</span><input name="address" id="address" placeholder="서울 성동구 사근동길 49"></label>
+            <div class="s2" style="display:flex;flex-direction:column;gap:3px;min-width:0">
+              <span style="font-size:11.5px;font-weight:700;color:var(--muted);letter-spacing:.1px">소재지 주소</span>
+              <div style="display:flex;gap:6px;align-items:center">
+                <input name="address" id="address" placeholder="서울 성동구 사근동 49">
+                <button type="button" class="btn mini primary" id="btnLookup" style="flex:0 0 auto;white-space:nowrap;padding:8px 10px">🔍 건축물·토지 조회</button>
+              </div>
+              <div class="gen-info" id="lookupInfo" style="min-height:0"></div>
+            </div>
             <label class="fld"><span>동 / 호수</span><input name="dong_ho" id="dong_ho" placeholder="103동 701호"></label>
             <label class="fld"><span>해당층</span><input name="floor" id="floor" placeholder="3 (반지하·옥탑도 그대로)"></label>
             <label class="fld"><span>총층수</span><input name="total_floors" id="total_floors" placeholder="5"></label>
@@ -592,6 +598,69 @@ function collectForm() {
     public_records: collectRecords(),
   };
   return payload;
+}
+
+/* ── 🔍 건축물·토지 조회 (공공데이터포털 건축HUB) ───────── */
+function setIfEmpty(el, value) {
+  if (!el || value === undefined || value === null || value === '') return false;
+  if (String(el.value || '').trim()) return false;
+  el.value = String(value);
+  return true;
+}
+
+function applyLookup(result) {
+  const fields = result.fields || {};
+  let filled = 0;
+  ['approval_date', 'total_floors', 'exclusive_area', 'supply_area', 'parking', 'elevator', 'is_illegal_building']
+    .forEach((key) => { if (setIfEmpty($(key), fields[key])) filled += 1; });
+  const records = result.records || {};
+  Object.keys(records).forEach((kind) => {
+    const block = document.querySelector('#recordsWrap .rec[data-kind="' + kind + '"]');
+    if (!block) return;
+    const values = records[kind] || {};
+    Object.keys(values).forEach((key) => {
+      const input = block.querySelector('input[data-key="' + key + '"]');
+      if (setIfEmpty(input, values[key])) filled += 1;
+    });
+  });
+  return filled;
+}
+
+async function lookupAddress() {
+  const address = $('address').value.trim();
+  if (!address) { toast('주소를 먼저 적어 주세요.', true); $('address').focus(); return; }
+  const button = $('btnLookup');
+  const label = button.textContent;
+  button.disabled = true;
+  button.textContent = '조회 중…';
+  $('lookupInfo').textContent = '건축물대장을 조회하는 중…';
+  $('lookupInfo').style.color = '';
+  try {
+    const result = await api('/api/listings/lookup-address', {
+      method: 'POST',
+      body: JSON.stringify({address: address, dong_ho: $('dong_ho').value.trim()})
+    });
+    const filled = applyLookup(result);
+    const parts = [];
+    if (result.jibun) parts.push(result.jibun);
+    if (result.summary) parts.push(result.summary);
+    if (filled) parts.push(filled + '개 칸 채움');
+    if (result.warnings && result.warnings.length) parts.push('⚠ ' + result.warnings.join(' / '));
+    $('lookupInfo').textContent = parts.join(' · ');
+    $('lookupInfo').style.color = '';
+    if (result.ok) {
+      toast('조회했습니다. ' + (filled ? filled + '개 칸을 채웠습니다.' : '이미 적은 칸은 그대로 두었습니다.'));
+    } else {
+      toast(result.summary || '건축물대장 자료가 없습니다.', true);
+    }
+  } catch (error) {
+    $('lookupInfo').textContent = '조회 실패: ' + error.message;
+    $('lookupInfo').style.color = 'var(--danger)';
+    toast('건축물·토지 조회 실패: ' + error.message, true);
+  } finally {
+    button.disabled = false;
+    button.textContent = label;
+  }
 }
 
 function updateDescCount() {
@@ -987,6 +1056,10 @@ $('photoInput').addEventListener('change', (event) => {
 }));
 
 $('btnPw').addEventListener('click', (event) => { event.preventDefault(); openPw(); });
+$('btnLookup').addEventListener('click', lookupAddress);
+$('address').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') { event.preventDefault(); lookupAddress(); }
+});
 $('pwClose').addEventListener('click', closePw);
 $('pwCancel').addEventListener('click', closePw);
 $('pwSave').addEventListener('click', savePw);
