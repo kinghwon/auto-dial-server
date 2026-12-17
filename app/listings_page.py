@@ -1,0 +1,942 @@
+"""매물장 웹 페이지(`/listings`) — 등록·수정·삭제·검색 + 표시·광고 점검 + 사진 + 홍보 문구.
+
+대시보드(`static/index.html`)와 같은 밝은 톤·색을 쓰고, 입력은 한 줄에 여러 칸을 놓는
+고밀도 배치로 하되 글씨 크기는 줄이지 않는다(사용자 선호). 화면은 서버의
+`/api/listings*` 만 호출하므로, 이 페이지 자체에는 매물 데이터가 들어 있지 않다.
+"""
+from __future__ import annotations
+
+from fastapi.responses import HTMLResponse
+
+from .listings import (
+    COMMON_OPTIONS,
+    DESCRIPTION_MAX,
+    DIRECTION_BASES,
+    DIRECTIONS,
+    ILLEGAL_BUILDING_LABELS,
+    LISTING_TYPES,
+    OFFICE,
+    TRADE_TYPES,
+)
+
+
+def _options(values: list[str], selected: str = "", empty: str = "") -> str:
+    parts = []
+    if empty:
+        parts.append(f'<option value="">{empty}</option>')
+    for value in values:
+        mark = " selected" if value == selected else ""
+        parts.append(f'<option value="{value}"{mark}>{value}</option>')
+    return "".join(parts)
+
+
+def _illegal_options() -> str:
+    parts = []
+    for value, label in ILLEGAL_BUILDING_LABELS.items():
+        parts.append(f'<option value="{value}">{label}</option>')
+    return "".join(parts)
+
+
+def _option_chips() -> str:
+    parts = []
+    for name in COMMON_OPTIONS:
+        parts.append(
+            f'<label class="chip"><input type="checkbox" name="option" value="{name}"><span>{name}</span></label>'
+        )
+    return "".join(parts)
+
+
+HTML = """<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#1b2a4a">
+<title>매물장 · 미래부동산</title>
+<style>
+  :root{
+    --bg:#f4f6fb; --card:#ffffff; --line:#e4e9f2; --line-strong:#d3dbe8;
+    --text:#182033; --muted:#6d7b91; --primary:#2f6bed; --primary-dark:#1f52c4;
+    --ok:#0f9d58; --ok-bg:#e7f7ee; --warn:#c77700; --warn-bg:#fff4e0;
+    --danger:#d93a3f; --danger-bg:#fdecec; --info-bg:#eaf1ff; --info:#2456c9;
+    --radius:14px; --shadow:0 1px 2px rgba(16,24,40,.04), 0 8px 24px rgba(16,24,40,.05);
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{background:var(--bg);color:var(--text);font-size:14px;line-height:1.5;
+    font-family:"Pretendard","Apple SD Gothic Neo","Malgun Gothic","Noto Sans KR",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    -webkit-font-smoothing:antialiased;}
+  a{color:var(--primary);text-decoration:none}
+  button{font-family:inherit;font-size:13px;cursor:pointer}
+  h1,h2,h3,h4{margin:0;font-weight:700}
+  .wrap{max-width:1320px;margin:0 auto;padding:0 20px 72px}
+  .topbar{background:linear-gradient(135deg,#16233d,#243a63);color:#fff;padding:15px 0 13px;position:sticky;top:0;z-index:30;box-shadow:0 2px 12px rgba(12,22,42,.18)}
+  .topbar .wrap{display:flex;align-items:center;justify-content:space-between;gap:16px;padding-bottom:0}
+  .brand{display:flex;align-items:center;gap:12px;font-size:19px;font-weight:800;letter-spacing:-.2px}
+  .brand .logo{width:38px;height:38px;border-radius:11px;background:rgba(255,255,255,.14);display:grid;place-items:center;font-size:19px}
+  .brand small{display:block;font-size:11px;font-weight:500;color:#a8bad8;letter-spacing:.2px;margin-top:2px}
+  .top-actions{display:flex;align-items:center;gap:10px;font-size:12px;color:#c4d2e8}
+  .top-actions a{color:#c4d2e8;background:rgba(255,255,255,.1);padding:7px 12px;border-radius:9px}
+  .top-actions a:hover{background:rgba(255,255,255,.2);color:#fff}
+  .conn{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border-radius:999px;background:rgba(255,255,255,.1)}
+  .conn i{width:8px;height:8px;border-radius:50%;background:#94a3b8;display:inline-block}
+  .conn.ok i{background:#34d399;box-shadow:0 0 0 3px rgba(52,211,153,.22)}
+  .conn.bad i{background:#f87171}
+
+  .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow)}
+  .card + .card{margin-top:16px}
+  .card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 16px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+  .card-head h2{font-size:15.5px}
+  .card-head .sub{font-size:12px;color:var(--muted);font-weight:500;margin-top:2px}
+  .card-body{padding:16px}
+
+  .toolbar{margin-top:18px;padding:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .toolbar input[type=search]{flex:1 1 260px;min-width:200px}
+  .toolbar select{flex:0 0 auto}
+  input,select,textarea{
+    font-family:inherit;font-size:14px;color:var(--text);background:#fff;
+    border:1px solid var(--line-strong);border-radius:9px;padding:8px 10px;outline:none;width:100%
+  }
+  input:focus,select:focus,textarea:focus{border-color:var(--primary);box-shadow:0 0 0 3px rgba(47,107,237,.12)}
+  textarea{resize:vertical;line-height:1.55}
+  label.fld{display:flex;flex-direction:column;gap:3px;min-width:0}
+  label.fld > span{font-size:11.5px;font-weight:700;color:var(--muted);letter-spacing:.1px}
+  .btn{background:#fff;border:1px solid var(--line-strong);color:#3c4a60;padding:8px 13px;border-radius:9px;font-weight:700}
+  .btn:hover{border-color:#b9c5d8;color:var(--text)}
+  .btn.primary{background:var(--primary);border-color:var(--primary);color:#fff}
+  .btn.primary:hover{background:var(--primary-dark);border-color:var(--primary-dark)}
+  .btn.danger{background:var(--danger-bg);border-color:#f3c9ca;color:var(--danger)}
+  .btn.mini{padding:4px 9px;font-size:12px;border-radius:7px}
+  .btn:disabled{opacity:.55;cursor:default}
+
+  .grid2{display:grid;grid-template-columns:1.05fr 1.2fr;gap:16px;margin-top:16px;align-items:start}
+  @media(max-width:1080px){.grid2{grid-template-columns:1fr}}
+  .table-wrap{overflow-x:auto}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{padding:10px 10px;text-align:left;border-bottom:1px solid var(--line);vertical-align:middle}
+  th{font-size:11.5px;color:var(--muted);font-weight:700;background:#fafbfe;white-space:nowrap}
+  tr:last-child td{border-bottom:none}
+  tbody tr{cursor:pointer}
+  tbody tr:hover{background:#f8faff}
+  tbody tr.sel{background:#eef4ff}
+  td.num{font-variant-numeric:tabular-nums;white-space:nowrap}
+  .muted{color:var(--muted)}
+  .empty{padding:32px 12px;text-align:center;color:var(--muted);font-size:13px}
+  .badge{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:11.5px;font-weight:700;white-space:nowrap}
+  .b-ok{background:var(--ok-bg);color:var(--ok)}
+  .b-warn{background:var(--warn-bg);color:var(--warn)}
+  .b-danger{background:var(--danger-bg);color:var(--danger)}
+  .b-gray{background:#eef1f6;color:#5a6a80}
+  .b-info{background:var(--info-bg);color:var(--info)}
+
+  .form-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px 10px}
+  .form-grid .s2{grid-column:span 2}
+  .form-grid .s4{grid-column:1/-1}
+  @media(max-width:720px){.form-grid{grid-template-columns:repeat(2,minmax(0,1fr))} .form-grid .s2{grid-column:span 2}}
+  .sect{margin:14px 0 6px;font-size:12px;font-weight:800;color:#3c4a60;letter-spacing:.2px;border-top:1px dashed var(--line);padding-top:12px}
+  .sect:first-child{margin-top:0;border-top:none;padding-top:0}
+  .chips{display:flex;flex-wrap:wrap;gap:6px}
+  .chip{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--line-strong);border-radius:999px;padding:4px 10px;font-size:12.5px;background:#fff;cursor:pointer}
+  .chip input{margin:0;width:auto}
+  .chip:has(input:checked){background:var(--info-bg);border-color:#bcd0fb;color:var(--info);font-weight:700}
+  .mgmt-row{display:grid;grid-template-columns:1fr 110px 34px;gap:6px;align-items:center;margin-bottom:6px}
+  .mgmt-row button{width:34px;height:34px;border-radius:8px;border:1px solid var(--line-strong);background:#fff;color:var(--danger)}
+  .row-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:14px}
+  .hint{font-size:11.5px;color:var(--muted)}
+  .desc-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px}
+  .desc-head .left{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  #descCount.ok{color:var(--muted)}
+  #descCount.over{color:var(--danger);font-weight:800}
+
+  .checks{display:flex;flex-direction:column;gap:6px;margin-top:10px}
+  .check-row{display:flex;gap:8px;align-items:flex-start;font-size:12.8px;padding:7px 9px;border-radius:9px;background:#fafbfe;border:1px solid var(--line)}
+  .check-row .dot{width:8px;height:8px;border-radius:50%;margin-top:5px;flex:0 0 8px;background:#c6cfdd}
+  .check-row.error{background:#fff6f6;border-color:#f6d5d6}
+  .check-row.error .dot{background:var(--danger)}
+  .check-row.warning{background:#fffbf1;border-color:#f4e3c4}
+  .check-row.warning .dot{background:var(--warn)}
+  .check-row.ok .dot{background:var(--ok)}
+  .check-row.info .dot{background:var(--info)}
+  .check-row b{font-weight:700}
+  .check-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px;font-weight:700}
+  .footer-box{margin-top:8px;background:#f6f8fd;border:1px solid #e5ebf8;border-radius:10px;padding:9px 10px;font-size:12px;color:#3c4a60;word-break:break-all}
+
+  .photos{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+  .thumb{position:relative;width:96px;height:96px;border-radius:10px;overflow:hidden;border:1px solid var(--line-strong);background:#eef1f6}
+  .thumb img{width:100%;height:100%;object-fit:cover;display:block}
+  .thumb button{position:absolute;top:3px;right:3px;width:22px;height:22px;border-radius:50%;border:none;background:rgba(20,28,44,.72);color:#fff;font-size:13px;line-height:1;display:grid;place-items:center}
+  .thumb .pending{position:absolute;bottom:0;left:0;right:0;background:rgba(20,28,44,.66);color:#fff;font-size:10px;text-align:center;padding:1px}
+  .upload{border:1px dashed var(--line-strong);border-radius:10px;padding:10px;background:#fbfcff;margin-top:8px}
+  .upload input[type=file]{border:none;padding:0;background:transparent}
+  .toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(20px);background:#16233d;color:#fff;
+    padding:10px 16px;border-radius:10px;font-size:13px;box-shadow:0 10px 30px rgba(16,24,40,.25);opacity:0;transition:.2s;z-index:90;pointer-events:none}
+  .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+  .toast.bad{background:#a4232a}
+  .gen-info{margin-top:6px;font-size:11.5px;color:var(--info);min-height:16px}
+
+  /* 공적장부 4종 */
+  .rec{border:1px solid var(--line);border-radius:11px;padding:10px;background:#fbfcff;margin-bottom:8px}
+  .rec-head{display:flex;align-items:center;gap:8px;justify-content:space-between;flex-wrap:wrap;margin-bottom:8px}
+  .rec-head b{font-size:13px}
+  .rec-head .files{display:flex;gap:4px;flex-wrap:wrap}
+  .rec-fields{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px 8px}
+  @media(max-width:720px){.rec-fields{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  .rec-fields label{display:flex;flex-direction:column;gap:2px;min-width:0}
+  .rec-fields span{font-size:11px;color:var(--muted);font-weight:700}
+  .rec-fields input{font-size:12.5px;padding:5px 8px;border-radius:7px}
+  .rec-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;align-items:center}
+  .rec-text{width:100%;margin-top:6px;font-size:12.5px;padding:6px 8px;border-radius:8px;display:none}
+  .rec-text.open{display:block}
+  .rec-docs{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+  .rec-doc{display:inline-flex;align-items:center;gap:6px;background:#fff;border:1px solid var(--line-strong);border-radius:999px;padding:3px 9px;font-size:11.5px}
+  .rec-doc button{border:none;background:transparent;color:var(--danger);font-size:11px;cursor:pointer}
+  .rec-doc .pending{color:var(--warn);font-weight:700}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="wrap">
+    <div class="brand"><span class="logo">🏢</span><div>미래부동산 매물장<small>__OFFICE_NAME__ · __OFFICE_PHONE__</small></div></div>
+    <div class="top-actions">
+      <span class="conn" id="conn"><i></i><span id="connText">서버 확인 중</span></span>
+      <a href="/">대시보드</a>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <div class="card toolbar">
+    <input type="search" id="q" placeholder="주소 · 제목 · 동/호수 검색">
+    <select id="fTrade" style="max-width:130px">__TRADE_OPTIONS__</select>
+    <select id="fType" style="max-width:130px">__TYPE_OPTIONS__</select>
+    <button class="btn primary" id="btnNew">+ 새 매물</button>
+    <span class="hint" id="listCount"></span>
+  </div>
+
+  <div class="grid2">
+    <section class="card">
+      <div class="card-head">
+        <div><h2>매물 목록</h2><div class="sub" id="listSub">최근 수정 순</div></div>
+        <button class="btn mini" id="btnReload">새로고침</button>
+      </div>
+      <div class="table-wrap">
+        <table id="tbl">
+          <thead><tr><th>매물</th><th>거래</th><th>가격</th><th>면적</th><th>층</th><th>사진</th><th>점검</th></tr></thead>
+          <tbody id="tbody"><tr><td colspan="7" class="empty">불러오는 중…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card" id="formCard">
+      <div class="card-head">
+        <div><h2 id="formTitle">새 매물 등록</h2><div class="sub" id="formSub">주소를 먼저 적으면 홍보 문구를 자동으로 만들 수 있습니다.</div></div>
+        <div style="display:flex;gap:6px">
+          <button class="btn mini" id="btnClear">비우기</button>
+        </div>
+      </div>
+      <div class="card-body">
+        <form id="form" autocomplete="off" onsubmit="return false">
+          <div class="form-grid">
+            <div class="sect s4">기본 정보</div>
+            <label class="fld s2"><span>매물 제목</span><input name="title" id="title" placeholder="비우면 주소로 자동 생성"></label>
+            <label class="fld"><span>매물 종류</span><select name="listing_type" id="listing_type">__LISTING_TYPES__</select></label>
+            <label class="fld"><span>거래 형태</span><select name="trade_type" id="trade_type">__TRADE_TYPES__</select></label>
+
+            <label class="fld s2"><span>소재지 주소</span><input name="address" id="address" placeholder="서울 성동구 사근동길 49"></label>
+            <label class="fld"><span>동 / 호수</span><input name="dong_ho" id="dong_ho" placeholder="103동 701호"></label>
+            <label class="fld"><span>해당층</span><input name="floor" id="floor" placeholder="3 (반지하·옥탑도 그대로)"></label>
+            <label class="fld"><span>총층수</span><input name="total_floors" id="total_floors" placeholder="5"></label>
+            <label class="fld"><span>방향</span><select name="direction" id="direction">__DIRECTIONS__</select></label>
+            <label class="fld"><span>방향 기준</span><select name="direction_basis" id="direction_basis">__DIRECTION_BASES__</select></label>
+            <label class="fld"><span>방 수</span><input name="rooms" id="rooms" type="number" min="0" step="1" placeholder="2"></label>
+            <label class="fld"><span>욕실 수</span><input name="bathrooms" id="bathrooms" type="number" min="0" step="1" placeholder="1"></label>
+
+            <div class="sect s4">면적 · 가격</div>
+            <label class="fld"><span>전용면적 (㎡)</span><input name="exclusive_area" id="exclusive_area" type="number" min="0" step="0.01" placeholder="39.6"></label>
+            <label class="fld"><span>공급면적 (㎡)</span><input name="supply_area" id="supply_area" type="number" min="0" step="0.01" placeholder="52.3"></label>
+            <label class="fld"><span>보증금 / 매매가 (만원)</span><input name="deposit" id="deposit" type="number" min="0" step="1" placeholder="1000"></label>
+            <label class="fld"><span>월세 (만원)</span><input name="monthly_rent" id="monthly_rent" type="number" min="0" step="1" placeholder="50"></label>
+            <label class="fld"><span>관리비 (만원)</span><input name="mgmt_fee" id="mgmt_fee" type="number" min="0" step="0.1" placeholder="8"></label>
+            <label class="chip" style="align-self:end;margin-bottom:2px"><input type="checkbox" id="mgmt_is_fixed" checked><span>관리비 정액</span></label>
+            <div class="s4">
+              <div class="hint" style="margin-bottom:5px">관리비 포함 비목 — 10만원 이상이면 비목별 금액까지 표시해야 합니다.</div>
+              <div id="mgmtList"></div>
+              <button type="button" class="btn mini" id="btnAddMgmt">+ 비목 추가</button>
+            </div>
+
+            <div class="sect s4">건물 · 입주</div>
+            <label class="fld"><span>사용승인일</span><input name="approval_date" id="approval_date" placeholder="2015-03-02"></label>
+            <label class="fld"><span>주차</span><input name="parking" id="parking" placeholder="1대 가능 / 불가"></label>
+            <label class="fld"><span>엘리베이터</span><select name="elevator" id="elevator"><option value=""></option><option>있음</option><option>없음</option></select></label>
+            <label class="fld"><span>입주가능일</span><input name="move_in_date" id="move_in_date" placeholder="즉시입주 / 2027-01-05"></label>
+            <label class="fld s2"><span>위반건축물 여부 (건축물대장 확인)</span><select name="is_illegal_building" id="is_illegal_building">__ILLEGAL__</select></label>
+
+            <div class="sect s4">📑 공적장부 4종 관리 &amp; 자동 채우기 <span class="hint" style="font-weight:500">— 문서를 올리면 면적·층수·위반건축물 같은 값을 읽어 매물 칸에 넣습니다.</span></div>
+            <div class="s4" id="recordsWrap"></div>
+            <div class="s4 gen-info" id="recInfo"></div>
+
+            <div class="sect s4">옵션</div>
+            <div class="chips s4">__OPTION_CHIPS__</div>
+
+            <div class="sect s4">광고 설명 · 사진</div>
+            <div class="s4">
+              <div class="desc-head">
+                <div class="left">
+                  <select id="genTarget" style="max-width:150px">
+                    <option value="대학생·직장인">대학생·직장인</option>
+                    <option value="대학생">대학생</option>
+                    <option value="직장인">직장인</option>
+                    <option value="1인가구">1인가구</option>
+                    <option value="신혼부부">신혼부부</option>
+                    <option value="가족">가족</option>
+                  </select>
+                  <button type="button" class="btn mini primary" id="btnGen">✨ 주소 기반 홍보 문구 자동 생성</button>
+                </div>
+                <span class="hint" id="descCount">0 / 1,000자</span>
+              </div>
+              <textarea name="description" id="description" rows="7" placeholder="[제목] … [교통·입지] … [매물 정보] …"></textarea>
+              <div class="gen-info" id="genInfo"></div>
+            </div>
+            <label class="fld s4"><span>비공개 메모 (비밀번호·임대인 연락처 — 광고에 나가지 않습니다)</span><textarea name="memo" id="memo" rows="2"></textarea></label>
+
+            <div class="s4 upload">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+                <b style="font-size:12.5px">사진</b>
+                <span class="hint" id="photoHint">여러 장 선택 가능 · JPG · PNG · WEBP · GIF · 장당 12MB</span>
+              </div>
+              <input type="file" id="photoInput" accept="image/*" multiple>
+              <div class="photos" id="thumbs"></div>
+            </div>
+          </div>
+
+          <div class="row-actions">
+            <button type="button" class="btn primary" id="btnSave">저장</button>
+            <button type="button" class="btn" id="btnCheck">필수 항목 점검</button>
+            <button type="button" class="btn danger" id="btnDelete" style="margin-left:auto" hidden>삭제</button>
+          </div>
+        </form>
+
+        <div id="checkWrap" hidden>
+          <div class="sect">표시·광고 점검 결과</div>
+          <div class="check-head" id="checkHead"></div>
+          <div class="checks" id="checkList"></div>
+          <div class="footer-box" id="officeBox"></div>
+        </div>
+      </div>
+    </section>
+  </div>
+</main>
+<div class="toast" id="toast"></div>
+
+<script>
+const MAX_DESC = __DESC_MAX__;
+const state = { listings: [], current: null, photos: [], draft: [], check: null, documents: {}, draftRecords: [] };
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const num = (v) => (v === '' || v === null || v === undefined) ? null : Number(v);
+
+let toastTimer = null;
+function toast(message, bad) {
+  const el = $('toast');
+  el.textContent = message;
+  el.className = 'toast show' + (bad ? ' bad' : '');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.className = 'toast'; }, 2600);
+}
+
+async function api(path, options) {
+  const res = await fetch(path, Object.assign({headers: {'Content-Type': 'application/json'}}, options || {}));
+  let body = null;
+  try { body = await res.json(); } catch (e) { body = null; }
+  if (!res.ok) {
+    const detail = body && body.detail ? (typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail)) : ('HTTP ' + res.status);
+    throw new Error(detail);
+  }
+  return body || {};
+}
+
+/* ── 목록 ─────────────────────────────────────────── */
+function priceOf(item) {
+  if (item.price_text) return item.price_text;
+  return '-';
+}
+
+function badgeFor(item) {
+  if (!item.check_errors && !item.check_warnings) return '<span class="badge b-ok">확인</span>';
+  if (item.check_errors) return '<span class="badge b-danger">필수 ' + item.check_errors + '</span>';
+  return '<span class="badge b-warn">확인 ' + item.check_warnings + '</span>';
+}
+
+function renderList() {
+  const tbody = $('tbody');
+  if (!state.listings.length) {
+    tbody.innerHTML = '<tr><td colspan="7" class="empty">등록된 매물이 없습니다.<br>오른쪽 폼에서 첫 매물을 등록하세요.</td></tr>';
+    $('listCount').textContent = '';
+    return;
+  }
+  tbody.innerHTML = state.listings.map((item) => {
+    const sel = state.current && state.current.id === item.id ? ' class="sel"' : '';
+    const sub = [item.listing_type, item.full_address || item.address].filter(Boolean).join(' · ');
+    return '<tr data-id="' + item.id + '"' + sel + '>' +
+      '<td><b>' + esc(item.title || '(제목 없음)') + '</b><div class="hint">' + esc(sub) + '</div></td>' +
+      '<td class="num">' + esc(item.trade_type) + '</td>' +
+      '<td class="num">' + esc(priceOf(item)) + '</td>' +
+      '<td class="num">' + esc(item.area_text || '-') + '</td>' +
+      '<td class="num">' + esc(item.floor ? item.floor + (item.total_floors ? '/' + item.total_floors : '') + '층' : '-') + '</td>' +
+      '<td class="num">' + (item.photo_count ? item.photo_count + '장' : '-') + '</td>' +
+      '<td>' + badgeFor(item) + '</td></tr>';
+  }).join('');
+  $('listCount').textContent = state.listings.length + '건';
+  tbody.querySelectorAll('tr[data-id]').forEach((tr) => {
+    tr.addEventListener('click', () => selectListing(Number(tr.dataset.id)));
+  });
+}
+
+async function loadList() {
+  const params = new URLSearchParams();
+  const q = $('q').value.trim();
+  if (q) params.set('q', q);
+  if ($('fTrade').value) params.set('trade_type', $('fTrade').value);
+  if ($('fType').value) params.set('listing_type', $('fType').value);
+  try {
+    const data = await api('/api/listings?' + params.toString());
+    state.listings = data.listings || [];
+    setConn(true);
+  } catch (e) {
+    state.listings = [];
+    setConn(false);
+    toast('매물 목록을 불러오지 못했습니다: ' + e.message, true);
+  }
+  renderList();
+}
+
+function setConn(ok) {
+  const el = $('conn');
+  el.className = 'conn ' + (ok ? 'ok' : 'bad');
+  $('connText').textContent = ok ? '서버 연결됨' : '서버 연결 실패';
+}
+
+/* ── 폼 ───────────────────────────────────────────── */
+function setValue(name, value) {
+  const el = document.getElementById(name);
+  if (!el) return;
+  if (el.type === 'checkbox') { el.checked = !!value; return; }
+  el.value = (value === null || value === undefined) ? '' : value;
+}
+
+function clearForm() {
+  state.current = null;
+  state.photos = [];
+  state.draft = [];
+  state.check = null;
+  state.documents = {};
+  state.draftRecords = [];
+  $('form').reset();
+  setValue('trade_type', '월세');
+  $('mgmt_is_fixed').checked = true;
+  $('mgmtList').innerHTML = '';
+  renderRecords({}, {});
+  $('recInfo').textContent = '';
+  $('formTitle').textContent = '새 매물 등록';
+  $('formSub').textContent = '주소를 먼저 적으면 홍보 문구를 자동으로 만들 수 있습니다.';
+  $('btnDelete').hidden = true;
+  $('checkWrap').hidden = true;
+  $('genInfo').textContent = '';
+  $('photoInput').value = '';
+  renderPhotos();
+  updateDescCount();
+  renderList();
+}
+
+function fillForm(item) {
+  ['title','listing_type','trade_type','address','dong_ho','floor','total_floors','direction','direction_basis',
+   'rooms','bathrooms','exclusive_area','supply_area','deposit','monthly_rent','mgmt_fee','approval_date','parking',
+   'elevator','move_in_date','is_illegal_building','description','memo'].forEach((key) => setValue(key, item[key]));
+  $('mgmt_is_fixed').checked = !!item.mgmt_is_fixed;
+  document.querySelectorAll('input[name=option]').forEach((box) => { box.checked = (item.options || []).includes(box.value); });
+  $('mgmtList').innerHTML = '';
+  (item.mgmt_items || []).forEach((entry) => addMgmtRow(entry.name, entry.amount));
+  state.photos = item.photos || [];
+  state.draft = [];
+  state.documents = item.record_documents || {};
+  state.draftRecords = [];
+  renderRecords(item.public_records || {}, state.documents);
+  $('recInfo').textContent = '';
+  $('formTitle').textContent = '매물 수정 · #' + item.id;
+  $('formSub').textContent = item.title || '';
+  $('btnDelete').hidden = false;
+  $('photoInput').value = '';
+  renderPhotos();
+  updateDescCount();
+  $('genInfo').textContent = '';
+}
+
+function addMgmtRow(name, amount) {
+  const row = document.createElement('div');
+  row.className = 'mgmt-row';
+  row.innerHTML = '<input placeholder="비목 (예: 청소비)" value="' + esc(name || '') + '">' +
+    '<input type="number" min="0" step="0.1" placeholder="금액(만원)" value="' + (amount === null || amount === undefined ? '' : amount) + '">' +
+    '<button type="button" title="비목 삭제">✕</button>';
+  row.querySelector('button').addEventListener('click', () => row.remove());
+  $('mgmtList').appendChild(row);
+}
+
+function collectForm() {
+  const payload = {
+    title: $('title').value.trim(),
+    listing_type: $('listing_type').value,
+    trade_type: $('trade_type').value,
+    address: $('address').value.trim(),
+    dong_ho: $('dong_ho').value.trim(),
+    floor: $('floor').value.trim(),
+    total_floors: $('total_floors').value.trim(),
+    direction: $('direction').value,
+    direction_basis: $('direction_basis').value,
+    rooms: num($('rooms').value),
+    bathrooms: num($('bathrooms').value),
+    exclusive_area: num($('exclusive_area').value),
+    supply_area: num($('supply_area').value),
+    deposit: num($('deposit').value),
+    monthly_rent: num($('monthly_rent').value),
+    mgmt_fee: num($('mgmt_fee').value),
+    mgmt_is_fixed: $('mgmt_is_fixed').checked,
+    mgmt_items: Array.from($('mgmtList').querySelectorAll('.mgmt-row')).map((row) => ({
+      name: row.querySelector('input').value.trim(),
+      amount: num(row.querySelectorAll('input')[1].value),
+    })).filter((entry) => entry.name),
+    approval_date: $('approval_date').value.trim(),
+    parking: $('parking').value.trim(),
+    elevator: $('elevator').value,
+    move_in_date: $('move_in_date').value.trim(),
+    is_illegal_building: $('is_illegal_building').value,
+    options: Array.from(document.querySelectorAll('input[name=option]:checked')).map((box) => box.value),
+    description: $('description').value,
+    memo: $('memo').value,
+    public_records: collectRecords(),
+  };
+  return payload;
+}
+
+function updateDescCount() {
+  const len = $('description').value.length;
+  const el = $('descCount');
+  el.textContent = len.toLocaleString() + ' / 1,000자';
+  el.className = len > MAX_DESC ? 'over' : 'ok';
+}
+
+/* ── 사진 ─────────────────────────────────────────── */
+function renderPhotos() {
+  const box = $('thumbs');
+  const parts = [];
+  state.photos.forEach((photo) => {
+    parts.push('<div class="thumb"><img src="' + esc(photo.url) + '" alt=""><button type="button" data-name="' + esc(photo.name) + '" title="사진 삭제">✕</button></div>');
+  });
+  state.draft.forEach((file, index) => {
+    parts.push('<div class="thumb"><img src="' + file.__url + '" alt=""><button type="button" data-draft="' + index + '" title="선택 취소">✕</button><div class="pending">저장 전</div></div>');
+  });
+  box.innerHTML = parts.join('');
+  box.querySelectorAll('button[data-name]').forEach((btn) => {
+    btn.addEventListener('click', () => deletePhoto(btn.dataset.name));
+  });
+  box.querySelectorAll('button[data-draft]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const index = Number(btn.dataset.draft);
+      URL.revokeObjectURL(state.draft[index].__url);
+      state.draft.splice(index, 1);
+      renderPhotos();
+    });
+  });
+}
+
+async function uploadPhotos(listingId, files) {
+  const form = new FormData();
+  Array.from(files).forEach((file) => form.append('files', file, file.name));
+  const res = await fetch('/api/listings/' + listingId + '/photos', {method: 'POST', body: form});
+  let body = null;
+  try { body = await res.json(); } catch (e) { body = null; }
+  if (!res.ok) {
+    const detail = body && body.detail ? body.detail : ('HTTP ' + res.status);
+    throw new Error(detail);
+  }
+  if (body && body.skipped && body.skipped.length) {
+    toast('일부 사진을 올리지 못했습니다: ' + body.skipped.map((item) => item.name + ' — ' + item.reason).join(', '), true);
+  }
+  return body || {};
+}
+
+async function deletePhoto(name) {
+  if (!state.current) return;
+  if (!confirm('이 사진을 삭제할까요?')) return;
+  try {
+    const res = await api('/api/listings/' + state.current.id + '/photos/' + encodeURIComponent(name), {method: 'DELETE'});
+    state.photos = res.photos || [];
+    renderPhotos();
+    toast('사진을 삭제했습니다.');
+    loadList();
+  } catch (e) {
+    toast('사진 삭제 실패: ' + e.message, true);
+  }
+}
+
+/* ── 점검 · 저장 ──────────────────────────────────── */
+const STATUS_ORDER = {error: 0, warning: 1, info: 2, ok: 3};
+function showCheck(result) {
+  if (!result || !result.items) return;
+  state.check = result;
+  $('checkWrap').hidden = false;
+  const head = $('checkHead');
+  const badge = result.errors ? '<span class="badge b-danger">필수 ' + result.errors + '건 누락</span>'
+    : (result.warnings ? '<span class="badge b-warn">확인 ' + result.warnings + '건</span>' : '<span class="badge b-ok">이상 없음</span>');
+  head.innerHTML = badge + '<span class="muted" style="font-weight:500">' + esc(result.summary || '') + '</span>';
+  const items = result.items.slice().sort((a, b) => (STATUS_ORDER[a.status] ?? 9) - (STATUS_ORDER[b.status] ?? 9));
+  $('checkList').innerHTML = items.map((item) =>
+    '<div class="check-row ' + item.status + '"><span class="dot"></span><div><b>' + esc(item.label) + '</b> · ' + esc(item.message) + '</div></div>'
+  ).join('');
+  const footer = result.office_footer || '';
+  $('officeBox').innerHTML = footer
+    ? '<div style="display:flex;gap:8px;align-items:flex-start"><div style="flex:1">' + esc(footer) + '</div>' +
+      '<button class="btn mini" id="btnCopyFooter">복사</button></div>'
+    : '';
+  const copyBtn = $('btnCopyFooter');
+  if (copyBtn) copyBtn.addEventListener('click', () => copyText(footer));
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('복사했습니다.');
+  } catch (e) {
+    const area = document.createElement('textarea');
+    area.value = text;
+    document.body.appendChild(area);
+    area.select();
+    document.execCommand('copy');
+    area.remove();
+    toast('복사했습니다.');
+  }
+}
+
+async function save() {
+  const payload = collectForm();
+  if (payload.description && payload.description.length > MAX_DESC) {
+    toast('광고 설명은 1,000자 이내로 줄여 주세요.', true);
+    return;
+  }
+  const btn = $('btnSave');
+  btn.disabled = true;
+  try {
+    let res;
+    if (state.current) {
+      res = await api('/api/listings/' + state.current.id, {method: 'PUT', body: JSON.stringify(payload)});
+    } else {
+      res = await api('/api/listings', {method: 'POST', body: JSON.stringify(payload)});
+    }
+    state.current = res.listing;
+    state.photos = res.listing.photos || [];
+    $('formTitle').textContent = '매물 수정 · #' + res.listing.id;
+    $('formSub').textContent = res.listing.title || '';
+    $('btnDelete').hidden = false;
+    if (state.draft.length) {
+      await uploadPhotos(res.listing.id, state.draft.map((file) => file));
+      state.draft.forEach((file) => file.__url && URL.revokeObjectURL(file.__url));
+      state.draft = [];
+      const fresh = await api('/api/listings/' + res.listing.id);
+      state.current = fresh.listing;
+      state.photos = fresh.listing.photos || [];
+    }
+    if (state.draftRecords.length) {
+      for (const item of state.draftRecords) {
+        const form = new FormData();
+        form.append('kind', item.kind);
+        form.append('file', item.file, item.file.name);
+        await fetch('/api/listings/' + res.listing.id + '/records', {method: 'POST', body: form});
+      }
+      state.draftRecords = [];
+      const fresh = await api('/api/listings/' + res.listing.id);
+      state.current = fresh.listing;
+      state.documents = fresh.listing.record_documents || {};
+      renderRecords(fresh.listing.public_records, state.documents);
+    }
+    $('photoInput').value = '';
+    renderPhotos();
+    showCheck(res.check);
+    await loadList();
+    toast('저장했습니다.');
+  } catch (e) {
+    toast('저장 실패: ' + e.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function checkDraft() {
+  try {
+    const result = await api('/api/listings/ad-check', {method: 'POST', body: JSON.stringify(collectForm())});
+    showCheck(result);
+    $('checkWrap').scrollIntoView({behavior: 'smooth', block: 'nearest'});
+  } catch (e) {
+    toast('점검 실패: ' + e.message, true);
+  }
+}
+
+async function deleteListing() {
+  if (!state.current) return;
+  if (!confirm('매물 #' + state.current.id + ' ‘' + (state.current.title || '') + '’ 을(를) 삭제할까요?\n사진도 함께 지워집니다.')) return;
+  try {
+    await api('/api/listings/' + state.current.id, {method: 'DELETE'});
+    toast('삭제했습니다.');
+    clearForm();
+    await loadList();
+  } catch (e) {
+    toast('삭제 실패: ' + e.message, true);
+  }
+}
+
+async function selectListing(id) {
+  try {
+    const data = await api('/api/listings/' + id);
+    state.current = data.listing;
+    fillForm(data.listing);
+    renderList();
+    const check = await api('/api/listings/' + id + '/ad-check');
+    showCheck(check);
+    $('formCard').scrollIntoView({behavior: 'smooth', block: 'start'});
+  } catch (e) {
+    toast('매물을 불러오지 못했습니다: ' + e.message, true);
+  }
+}
+
+async function generateAd() {
+  const btn = $('btnGen');
+  btn.disabled = true;
+  btn.textContent = '만드는 중…';
+  try {
+    const payload = collectForm();
+    payload.target = $('genTarget').value;
+    if (state.current) payload.listing_id = state.current.id;
+    const res = await api('/api/listings/generate-ad', {method: 'POST', body: JSON.stringify(payload)});
+    $('description').value = res.text || '';
+    updateDescCount();
+    const marks = (res.landmarks || []).slice(0, 3).map((item) => item.name + ' ' + item.walk_min + '분').join(' · ');
+    const g = res.geo || {};
+    const source = g.source === 'nominatim' ? '주소 확인 완료'
+      : (g.source && g.source.indexOf('keyword') === 0 ? '주소 키워드로 확인' : '주소 좌표 확인 안 됨');
+    $('genInfo').textContent = source + (marks ? ' · ' + marks : '') + ' · ' + (res.length || 0) + '자';
+  } catch (e) {
+    toast('문구 생성 실패: ' + e.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '✨ 주소 기반 홍보 문구 자동 생성';
+  }
+}
+
+/* ── 공적장부 4종 ───────────────────────────────── */
+const RECORD_KINDS = [
+  {kind: 'building', label: '건축물대장', fields: [['main_use','주용도'],['total_floors','총층수'],['approval_date','사용승인일'],['exclusive_area','전용면적'],['common_area','공용면적'],['parking','주차'],['elevator','승강기'],['illegal_building','위반건축물'],['address','소재지'],['note','비고']]},
+  {kind: 'registry', label: '등기부등본', fields: [['owner','소유자'],['mortgage','근저당'],['seizure','압류·가압류'],['read_date','열람일'],['address','소재지'],['note','비고']]},
+  {kind: 'land', label: '토지대장', fields: [['jimok','지목'],['area','토지면적'],['official_price','공시지가'],['address','소재지'],['note','비고']]},
+  {kind: 'land_use', label: '토지이용계획', fields: [['zone','용도지역'],['district','지구·구역'],['note','특이사항']]},
+];
+function recBlock(kind) {
+  return $('recordsWrap').querySelector('.rec[data-kind="' + kind + '"]');
+}
+
+function renderRecords(values, documents) {
+  const wrap = $('recordsWrap');
+  if (!wrap.dataset.built) {
+    wrap.innerHTML = RECORD_KINDS.map((cfg) =>
+      '<div class="rec" data-kind="' + cfg.kind + '">' +
+        '<div class="rec-head"><b>' + cfg.label + '</b><div class="files">' +
+          '<label class="btn mini rec-file"><span class="fname">파일 선택</span><input type="file" accept=".pdf,.txt,.md,image/*" hidden></label>' +
+          '<button type="button" class="btn mini" data-act="text">텍스트 붙여넣기</button>' +
+          '<button type="button" class="btn mini primary" data-act="extract">자동 추출 후 채우기</button>' +
+        '</div></div>' +
+        '<div class="rec-fields">' + cfg.fields.map((f) =>
+          '<label><span>' + f[1] + '</span><input data-key="' + f[0] + '" placeholder=""></label>').join('') + '</div>' +
+        '<textarea class="rec-text" rows="3" placeholder="' + cfg.label + ' 페이지의 글자를 그대로 붙여넣으세요"></textarea>' +
+        '<div class="rec-docs"></div>' +
+      '</div>').join('');
+    wrap.dataset.built = '1';
+    wrap.querySelectorAll('.rec').forEach((block) => {
+      const kind = block.dataset.kind;
+      block.querySelector('input[type=file]').addEventListener('change', (event) => {
+        block.__file = (event.target.files || [])[0] || null;
+        block.querySelector('.fname').textContent = block.__file ? block.__file.name.slice(0, 22) : '파일 선택';
+      });
+      block.querySelector('[data-act=text]').addEventListener('click', () => block.querySelector('.rec-text').classList.toggle('open'));
+      block.querySelector('[data-act=extract]').addEventListener('click', () => extractRecord(kind));
+    });
+  }
+  const rec = values || {};
+  RECORD_KINDS.forEach((cfg) => {
+    const block = recBlock(cfg.kind);
+    const data = rec[cfg.kind] || {};
+    block.querySelectorAll('[data-key]').forEach((input) => { input.value = data[input.dataset.key] || ''; });
+    const docs = (documents || {})[cfg.kind] || [];
+    const pending = state.draftRecords.filter((item) => item.kind === cfg.kind);
+    block.querySelector('.rec-docs').innerHTML =
+      docs.map((doc) => '<span class="rec-doc"><a href="' + esc(doc.url) + '" target="_blank" rel="noopener">' + esc(doc.name) + '</a>' +
+        '<button type="button" data-doc="' + esc(doc.name) + '" title="문서 삭제">✕</button></span>').join('') +
+      pending.map((item) => '<span class="rec-doc"><span class="pending">저장 전 · ' + esc(item.file.name) + '</span></span>').join('');
+    block.querySelectorAll('[data-doc]').forEach((btn) => {
+      btn.addEventListener('click', () => deleteRecordDoc(cfg.kind, btn.dataset.doc));
+    });
+  });
+}
+
+function collectRecords() {
+  const out = {};
+  RECORD_KINDS.forEach((cfg) => {
+    const block = recBlock(cfg.kind);
+    const values = {};
+    block.querySelectorAll('[data-key]').forEach((input) => { values[input.dataset.key] = input.value.trim(); });
+    out[cfg.kind] = values;
+  });
+  return out;
+}
+
+async function extractRecord(kind) {
+  const block = recBlock(kind);
+  const file = block.__file || null;
+  const text = block.querySelector('.rec-text').value.trim();
+  const info = $('recInfo');
+  if (!file && !text) {
+    toast('문서 파일을 고르거나 페이지 텍스트를 붙여넣으세요.', true);
+    return;
+  }
+  const form = new FormData();
+  form.append('kind', kind);
+  form.append('text', text);
+  if (state.current) form.append('listing_id', String(state.current.id));
+  if (file) form.append('file', file, file.name);
+  info.textContent = '문서를 읽는 중…';
+  try {
+    const res = await fetch('/api/listings/parse-record', {method: 'POST', body: form});
+    let data = {};
+    try { data = await res.json(); } catch (e) { data = {}; }
+    if (!res.ok) throw new Error(data.detail || ('HTTP ' + res.status));
+    const rec = (data.records || {})[kind] || {};
+    block.querySelectorAll('[data-key]').forEach((input) => {
+      const value = rec[input.dataset.key];
+      if (value && !input.value) input.value = value;
+    });
+    const filled = [];
+    Object.entries(data.fields || {}).forEach(([key, value]) => {
+      const el = document.getElementById(key);
+      if (!el || value === '' || value === null || value === undefined || el.value) return;
+      el.value = value;
+      filled.push(key);
+    });
+    if (file && !state.current) state.draftRecords.push({kind: kind, file: file});
+    if (state.current) {
+      const fresh = await api('/api/listings/' + state.current.id);
+      state.current = fresh.listing;
+      state.documents = fresh.listing.record_documents || {};
+      (data.applied || []).forEach((key) => {
+        const el = document.getElementById(key);
+        if (el && fresh.listing[key] !== undefined && fresh.listing[key] !== null) el.value = fresh.listing[key];
+      });
+      renderRecords(fresh.listing.public_records, state.documents);
+    } else {
+      renderRecords(collectRecords(), state.documents);
+    }
+    const warns = (data.warnings || []).join(' / ');
+    info.textContent = (data.ok ? '추출 완료: ' : '확인 필요: ') + (data.kind_label || '') +
+      ' · 문서 글자 ' + (data.text_length || 0).toLocaleString() + '자' + (warns ? ' · ' + warns : '');
+    toast(data.ok ? '공적장부에서 ' + filled.length + '개 칸을 채웠습니다.' : '값을 찾지 못했습니다(텍스트를 붙여넣어 보세요).', !data.ok);
+  } catch (e) {
+    info.textContent = '';
+    toast('공적장부 추출 실패: ' + e.message, true);
+  }
+}
+
+async function deleteRecordDoc(kind, name) {
+  if (!state.current) {
+    state.draftRecords = state.draftRecords.filter((item) => item.file.name !== name);
+    renderRecords(collectRecords(), state.documents);
+    return;
+  }
+  if (!confirm('이 공적장부 문서를 삭제할까요? (요약 값은 남습니다)')) return;
+  try {
+    const res = await api('/api/listings/' + state.current.id + '/records/' + kind + '/' + encodeURIComponent(name), {method: 'DELETE'});
+    state.documents = res.documents || {};
+    renderRecords(collectRecords(), state.documents);
+    toast('문서를 삭제했습니다.');
+  } catch (e) {
+    toast('문서 삭제 실패: ' + e.message, true);
+  }
+}
+
+/* ── 이벤트 ───────────────────────────────────────── */
+$('btnNew').addEventListener('click', () => { clearForm(); $('formCard').scrollIntoView({behavior: 'smooth', block: 'start'}); });
+$('btnClear').addEventListener('click', clearForm);
+$('btnReload').addEventListener('click', loadList);
+$('btnSave').addEventListener('click', save);
+$('btnCheck').addEventListener('click', checkDraft);
+$('btnDelete').addEventListener('click', deleteListing);
+$('btnGen').addEventListener('click', generateAd);
+$('btnAddMgmt').addEventListener('click', () => addMgmtRow('', null));
+$('description').addEventListener('input', updateDescCount);
+let searchTimer = null;
+$('q').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(loadList, 250); });
+$('fTrade').addEventListener('change', loadList);
+$('fType').addEventListener('change', loadList);
+$('photoInput').addEventListener('change', (event) => {
+  const files = Array.from(event.target.files || []);
+  if (!files.length) return;
+  if (state.current) {
+    uploadPhotos(state.current.id, files).then(async () => {
+      const fresh = await api('/api/listings/' + state.current.id);
+      state.current = fresh.listing;
+      state.photos = fresh.listing.photos || [];
+      $('photoInput').value = '';
+      renderPhotos();
+      toast(files.length + '장을 올렸습니다.');
+      loadList();
+    }).catch((e) => toast('사진 올리기 실패: ' + e.message, true));
+    return;
+  }
+  files.forEach((file) => {
+    file.__url = URL.createObjectURL(file);
+    state.draft.push(file);
+  });
+  $('photoInput').value = '';
+  renderPhotos();
+});
+['trade_type'].forEach((id) => $(id).addEventListener('change', () => {
+  const trade = $('trade_type').value;
+  $('monthly_rent').disabled = trade !== '월세';
+  if (trade !== '월세') $('monthly_rent').value = '';
+}));
+
+(async function init() {
+  renderRecords({}, {});
+  await loadList();
+  updateDescCount();
+  try {
+    const health = await fetch('/api/health').then((res) => res.json());
+    setConn(!!health.ok);
+  } catch (e) { setConn(false); }
+})();
+</script>
+</body>
+</html>
+"""
+
+
+def response() -> HTMLResponse:
+    """매물장 페이지 HTML(한글 UI · 캐시 없음)."""
+    page = HTML
+    page = page.replace("__OFFICE_NAME__", OFFICE["name"])
+    page = page.replace("__OFFICE_PHONE__", OFFICE["phone"])
+    page = page.replace("__TRADE_OPTIONS__", _options(TRADE_TYPES, "", "거래 전체"))
+    page = page.replace("__TYPE_OPTIONS__", _options(LISTING_TYPES, "", "종류 전체"))
+    page = page.replace("__LISTING_TYPES__", _options(LISTING_TYPES, "", "선택"))
+    page = page.replace("__TRADE_TYPES__", _options(TRADE_TYPES, "월세", ""))
+    page = page.replace("__DIRECTIONS__", _options(DIRECTIONS, "", "선택"))
+    page = page.replace("__DIRECTION_BASES__", _options(DIRECTION_BASES, "", "선택"))
+    page = page.replace("__ILLEGAL__", _illegal_options())
+    page = page.replace("__OPTION_CHIPS__", _option_chips())
+    page = page.replace("__DESC_MAX__", str(DESCRIPTION_MAX))
+    return HTMLResponse(page, headers={"Cache-Control": "no-store"})

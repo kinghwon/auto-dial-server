@@ -35,6 +35,24 @@ DB_PATH = Path(os.getenv("DB_PATH") or (DATA_DIR / "autodialer.db"))
 # MMS 첨부(사진)를 잠시 보관하는 곳. 재전송·재시도 때 파일을 다시 읽는다.
 MEDIA_DIR = Path(os.getenv("MEDIA_DIR") or (DATA_DIR / "media"))
 
+# ── 매물장(중개대상물) 사진 ───────────────────────────────────────
+# 매물 사진은 `{MEDIA_DIR}/listings/<매물번호>/<파일명>` 에 둔다.
+# 문자 첨부({MEDIA_DIR}/sms/)·자동 발신 DB·CCTV 녹화와는 완전히 분리한다.
+LISTING_PHOTO_DIR = Path(os.getenv("LISTING_PHOTO_DIR") or (MEDIA_DIR / "listings"))
+# 매물 한 건에 붙일 수 있는 사진 수 / 사진 한 장의 최대 크기(바이트)
+LISTING_MAX_PHOTOS = int(os.getenv("LISTING_MAX_PHOTOS", "20"))
+LISTING_PHOTO_MAX_BYTES = int(os.getenv("LISTING_PHOTO_MAX_BYTES", str(12 * 1024 * 1024)))
+# 주소 → 위경도 지오코딩(무료 Nominatim). 꺼 두면 내장 역·대학 좌표와 주소 키워드만 쓴다.
+LISTING_GEOCODE_ENABLED = (os.getenv("LISTING_GEOCODE_ENABLED", "1") or "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+LISTING_GEOCODE_URL = (os.getenv("LISTING_GEOCODE_URL") or "https://nominatim.openstreetmap.org/search").strip()
+# 지오코딩 응답을 기다리는 최대 시간(초) — 광고 문구 생성이 늦어지지 않게 3초 안에서 끝낸다.
+LISTING_GEOCODE_TIMEOUT_SEC = float(os.getenv("LISTING_GEOCODE_TIMEOUT_SEC", "3"))
+
 # 안드로이드 앱 APK 배포 폴더. 앱별 하위 폴더(app_id)에 latest.json + APK 를 둔다.
 APK_DIR = Path(os.getenv("APK_DIR") or (DATA_DIR / "apks"))
 # 앱이 돌려주는 download_url 에 쓸 공개 주소. 비어 있으면 요청 주소를 그대로 쓴다.

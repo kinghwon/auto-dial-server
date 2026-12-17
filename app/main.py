@@ -33,6 +33,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 
 from . import apps_page, app_logs, cctv, config, coupon_sync, db, github_release, gmail_otp, macro_store, scheduler, settings_store, sync
+from . import listings
 from .db import json_list
 from .models import (
     ArchiveRestore,
@@ -71,6 +72,8 @@ ARCHIVE_ALL_LIMIT = 5000
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.init_db()
+    # 매물장(중개대상물) 테이블 — 없으면 만든다(자동 발신 DB 의 다른 테이블은 건드리지 않는다).
+    listings.init_schema()
     if config.SCHEDULER_ENABLED:
         scheduler.start_scheduler()
     # Gmail 인증번호 메일 감시(주 서버에서만). 백그라운드 스레드라 기동을 막지 않는다.
@@ -3749,6 +3752,8 @@ def auto_dialer_settings_delete(backup_id: str):
 app.include_router(cctv.router)
 app.include_router(app_logs.router)
 app.include_router(coupon_sync.router)
+app.include_router(listings.router)
+app.include_router(listings.page_router)
 app.include_router(apps)
 app.include_router(sync.router)
 app.include_router(api)
