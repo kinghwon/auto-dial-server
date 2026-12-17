@@ -263,8 +263,8 @@ HTML = """<!DOCTYPE html>
               </div>
               <div class="gen-info" id="lookupInfo" style="min-height:0"></div>
             </div>
-            <label class="fld"><span>동</span><input name="dong_name" id="dong_name" placeholder="없으면 비움 (예: 103)"></label>
-            <label class="fld"><span>호수</span><input name="ho_name" id="ho_name" placeholder="예: 301"></label>
+            <label class="fld"><span>동</span><input name="dong_name" id="dong_name" placeholder="없으면 비움 (예: 103)" title="동 이름·번호. 빌라처럼 동이 없으면 비워 두세요."></label>
+            <label class="fld"><span>호수</span><input name="ho_name" id="ho_name" placeholder="예: 301" title="호수 (예: 301)"></label>
             <label class="fld"><span>해당층</span><input name="floor" id="floor" placeholder="3 (반지하·옥탑도 그대로)"></label>
             <label class="fld"><span>총층수</span><input name="total_floors" id="total_floors" placeholder="5"></label>
             <label class="fld"><span>방향</span><select name="direction" id="direction">__DIRECTIONS__</select></label>
@@ -549,6 +549,7 @@ function clearForm() {
   $('btnDelete').hidden = true;
   $('checkWrap').hidden = true;
   $('genInfo').textContent = '';
+  $('lookupInfo').textContent = '';
   $('photoInput').value = '';
   renderPhotos();
   updateDescCount();

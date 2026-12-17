@@ -1097,6 +1097,8 @@ def test_listings_page_splits_dong_and_ho_inputs(client: TestClient):
     # 저장·조회 때는 두 칸을 하나로 합쳐 보낸다(DB dong_ho 컬럼·확장프로그램 호환).
     assert "joinDongHo" in page.text
     assert "splitDongHo" in page.text
+    # 비우기를 누르면 지난 조회 결과 안내도 같이 지운다.
+    assert "$('lookupInfo').textContent = '';" in page.text
 
 
 def test_combine_dong_ho_makes_one_string():
