@@ -1016,7 +1016,10 @@ def test_lookup_returns_fields_and_records(client: TestClient, monkeypatch):
     assert fields["approval_date"] == "2015-03-02"
     assert fields["total_floors"] == "5"
     assert fields["exclusive_area"] == 39.6
-    assert fields["supply_area"] == 420.5
+    # 공급면적 = 전용 39.6 + 공용 12.7 (건물 연면적 420.5가 아니라 호실 기준)
+    assert fields["supply_area"] == 52.3
+    assert body["building"]["supply_area"] == 52.3
+    assert body["building"]["total_area"] == 420.5
     assert fields["parking"] == "1대"
     assert fields["elevator"] == "있음"
     assert fields["is_illegal_building"] == "no"
@@ -1030,6 +1033,51 @@ def test_lookup_returns_fields_and_records(client: TestClient, monkeypatch):
     # 주소가 법정동코드로 바뀌어 실제 건축HUB 주소로 호출됐는지
     assert any("sigunguCd=11200" in url and "bjdongCd=10600" in url for url in calls)
     assert any("getBrExposPubuseAreaInfo" in url and "hoNm=701" in url for url in calls)
+
+
+def test_lookup_supply_area_is_exclusive_plus_common(client: TestClient, monkeypatch):
+    """호실 조회의 공급면적은 전용+공용(14.36+4.67=19.03)이어야 하고, 건물 연면적(527.28)이면 안 된다."""
+    title = dict(TITLE_ITEM, bun="0180", ji="0003", dongNm="", totArea="527.28")
+    area = [
+        {"exposPubuseGbCdNm": "전유", "area": "14.36", "hoNm": "301", "flrNo": "3"},
+        {"exposPubuseGbCdNm": "공용", "area": "4.67", "hoNm": "301", "flrNo": "3"},
+    ]
+    _fake_buildhub(monkeypatch, title=[title], area=area, jijigu=JIJIGU_ITEMS)
+    body = client.post(
+        "/api/listings/lookup-address", json={"address": "서울 성동구 사근동 180-3", "ho": "301"}
+    ).json()
+    assert body["ok"] is True, body
+    assert body["fields"]["exclusive_area"] == 14.36
+    assert body["fields"]["supply_area"] == 19.03
+    assert body["building"]["supply_area"] == 19.03
+    assert body["building"]["common_area"] == 4.67
+    # 건물 연면적은 total_area 로만 남는다.
+    assert body["building"]["total_area"] == 527.28
+
+
+def test_lookup_supply_area_left_blank_when_common_missing(client: TestClient, monkeypatch):
+    """공용면적이 없으면 공급면적을 비우고, 건물 연면적을 공급면적으로 채우지 않는다."""
+    title = dict(TITLE_ITEM, bun="0180", ji="0003", dongNm="", totArea="527.28")
+    area = [{"exposPubuseGbCdNm": "전유", "area": "14.36", "hoNm": "301", "flrNo": "3"}]
+    _fake_buildhub(monkeypatch, title=[title], area=area, jijigu=JIJIGU_ITEMS)
+    body = client.post(
+        "/api/listings/lookup-address", json={"address": "서울 성동구 사근동 180-3", "ho": "301"}
+    ).json()
+    assert body["ok"] is True, body
+    assert body["fields"]["exclusive_area"] == 14.36
+    assert "supply_area" not in body["fields"]
+    assert body["building"]["total_area"] == 527.28
+    assert any("공용면적을 찾지 못해" in warning for warning in body["warnings"]), body["warnings"]
+
+
+def test_lookup_without_ho_keeps_total_area_as_supply_area(client: TestClient, monkeypatch):
+    """호수 없는 통건물 조회에서는 연면적을 그대로 쓴다(기존 동작 유지)."""
+    _fake_buildhub(monkeypatch, title=[TITLE_ITEM], jijigu=JIJIGU_ITEMS)
+    body = client.post(
+        "/api/listings/lookup-address", json={"address": "서울 성동구 사근동 49"}
+    ).json()
+    assert body["ok"] is True, body
+    assert body["fields"]["supply_area"] == 420.5
 
 
 def test_lookup_villa_ho_only_does_not_warn_about_missing_dong(client: TestClient, monkeypatch):

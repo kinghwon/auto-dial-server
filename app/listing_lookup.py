@@ -697,7 +697,18 @@ def lookup_address(
     except LookupError_ as exc:
         warnings.append(f"토지이용(지역지구구역) 조회는 실패했습니다: {exc.message}")
 
-    supply_area = _number(_pick(base, ("totArea", "totDongTotArea")))
+    total_area = _number(_pick(base, ("totArea", "totDongTotArea")))
+    # 공급면적 = 전용면적 + 공용면적. 건물 전체 연면적(totArea)은 호실 공급면적이 아니므로
+    # 호수를 지정해 조회했을 때는 연면적을 공급면적으로 쓰지 않는다.
+    supply_area: Optional[float] = None
+    if exclusive_area:
+        if common_area:
+            supply_area = round(exclusive_area + common_area, 2)
+        else:
+            warnings.append("공용면적을 찾지 못해 공급면적은 비워 두었습니다(전용면적만 있습니다).")
+    elif not codes.get("dong_ho"):
+        # 호수 없는 통건물 조회에서만 연면적을 참고한다.
+        supply_area = total_area
 
     records: dict[str, dict] = {
         "building": {
@@ -763,7 +774,7 @@ def lookup_address(
             "dong_nm": _pick(base, ("dongNm",)),
             "plat_area": _number(_pick(base, ("platArea",))),
             "arch_area": _number(_pick(base, ("archArea",))),
-            "total_area": _number(_pick(base, ("totArea",))),
+            "total_area": total_area,
         },
         "zones": zones,
         "fields": fields,
