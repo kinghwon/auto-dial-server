@@ -352,6 +352,12 @@ def _parse_body(text: str) -> dict:
     except ValueError:
         result["result_msg"] = "응답을 해석하지 못했습니다(JSON 아님)."
         return result
+    # 인증키·트래픽 오류는 response 가 아니라 OpenAPI_ServiceResponse 로 온다.
+    if isinstance(data, dict) and isinstance(data.get("OpenAPI_ServiceResponse"), dict):
+        header = data["OpenAPI_ServiceResponse"].get("cmmMsgHeader") or {}
+        result["result_code"] = str(header.get("returnReasonCode") or header.get("errCode") or "").strip()
+        result["result_msg"] = str(header.get("errMsg") or header.get("returnAuthMsg") or "").strip()
+        return result
     response = data.get("response") if isinstance(data, dict) else None
     if not isinstance(response, dict):
         result["result_msg"] = "응답에 response 가 없습니다."
@@ -479,6 +485,9 @@ def _parking_text(item: dict) -> str:
         for key in ("indrAutoUtcnt", "oudrAutoUtcnt", "indrMechUtcnt", "oudrMechUtcnt")
     )
     if total <= 0:
+        # 총괄표제부는 주차대수를 한 칸(totPkngCnt)으로 준다.
+        total = _number(_pick(item, ("totPkngCnt",))) or 0
+    if total <= 0:
         return ""
     return f"{int(total)}대"
 
@@ -541,12 +550,17 @@ def _split_areas(items: list[dict]) -> tuple[Optional[float], Optional[float]]:
 
 
 def _zones(items: list[dict]) -> tuple[str, str, list[str]]:
-    """지역지구구역 → (용도지역, 지구·구역, 전체 목록)."""
+    """지역지구구역 → (용도지역, 지구·구역, 전체 목록).
+
+    건축HUB 는 `jiyukCdNm`(용도지역) · `jiguCdNm`(용도지구) · `guyukCdNm`(용도구역) 을
+    따로 주기도 하고 `jijiguCdNm` 하나로 주기도 한다(둘 다 받는다).
+    """
     names: list[str] = []
     for item in items:
-        name = _pick(item, ("jijiguCdNm", "jijiguNm", "jijiguCd"))
-        if name and name not in names:
-            names.append(name)
+        for key in ("jiyukCdNm", "jijiguCdNm", "jiguCdNm", "guyukCdNm"):
+            name = _pick(item, (key,))
+            if name and name not in names:
+                names.append(name)
     zone = ""
     districts: list[str] = []
     for name in names:
@@ -615,7 +629,10 @@ def lookup_address(address: str, dong_ho: str = "", include_recap: bool = True) 
     elevator = _elevator_text(base)
     illegal = _illegal_text(base)
     if not illegal:
-        warnings.append("건축물대장 응답에 위반건축물 여부가 없어 '미확인'으로 두었습니다(건축물대장에서 직접 확인).")
+        warnings.append(
+            "공공데이터 건축물대장 API 는 위반건축물 여부를 주지 않아 '미확인'으로 두었습니다"
+            "(건축물대장·위반건축물 현황에서 직접 확인)."
+        )
 
     exclusive_area: Optional[float] = None
     common_area: Optional[float] = None

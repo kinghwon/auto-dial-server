@@ -1081,3 +1081,53 @@ def test_lookup_uses_key_file_when_env_missing(client: TestClient, monkeypatch):
     response = client.post("/api/listings/lookup-address", json={"address": "서울 성동구 사근동 49"})
     assert response.status_code == 200
     assert any("serviceKey=file-key-value" in url for url in calls)
+
+
+def test_lookup_reads_zones_from_jiyuk_and_jigu(client: TestClient, monkeypatch):
+    """건축HUB 지역지구구역은 jiyukCdNm(용도지역)·jiguCdNm(용도지구)로 따로 온다."""
+    jijigu = [{"jiyukCdNm": "제2종일반주거지역"}, {"jiguCdNm": "지구단위계획구역"}]
+    _fake_buildhub(monkeypatch, title=[TITLE_ITEM], jijigu=jijigu)
+    body = client.post(
+        "/api/listings/lookup-address", json={"address": "서울 성동구 사근동 49"}
+    ).json()
+    assert body["records"]["land_use"]["zone"] == "제2종일반주거지역"
+    assert body["records"]["land_use"]["district"] == "지구단위계획구역"
+
+
+def test_lookup_reads_parking_from_recap(client: TestClient, monkeypatch):
+    recap = {
+        "mainPurpsCdNm": "공동주택",
+        "grndFlrCnt": "15",
+        "totPkngCnt": "120",
+        "useAprDay": "20050101",
+        "totArea": "12000.5",
+    }
+    _fake_buildhub(monkeypatch, title=[], recap=[recap], jijigu=[])
+    body = client.post(
+        "/api/listings/lookup-address", json={"address": "서울 성동구 사근동 49"}
+    ).json()
+    assert body["fields"]["parking"] == "120대"
+    assert body["fields"]["approval_date"] == "2005-01-01"
+
+
+def test_lookup_handles_openapi_service_response_error(client: TestClient, monkeypatch):
+    """인증키 오류는 response 대신 OpenAPI_ServiceResponse(cmmMsgHeader) 로 온다."""
+    monkeypatch.setenv("DATA_GO_KR_API_KEY", "bad-key")
+
+    def fake_get(url, timeout=8.0):
+        return 200, json.dumps(
+            {
+                "OpenAPI_ServiceResponse": {
+                    "cmmMsgHeader": {
+                        "errMsg": "SERVICE_KEY_IS_NOT_REGISTERED_ERROR",
+                        "returnAuthMsg": "등록되지 않은 서비스키",
+                        "returnReasonCode": "30",
+                    }
+                }
+            }
+        )
+
+    monkeypatch.setattr(listing_lookup, "_http_get", fake_get)
+    response = client.post("/api/listings/lookup-address", json={"address": "서울 성동구 사근동 49"})
+    assert response.status_code == 502
+    assert "등록돼 있지 않습니다" in response.json()["detail"]
