@@ -1032,6 +1032,65 @@ def test_lookup_returns_fields_and_records(client: TestClient, monkeypatch):
     assert any("getBrExposPubuseAreaInfo" in url and "hoNm=701" in url for url in calls)
 
 
+def test_lookup_villa_ho_only_does_not_warn_about_missing_dong(client: TestClient, monkeypatch):
+    """빌라처럼 동 없이 '301호'만 적어도 '301동 자료를 찾지 못해' 경고가 뜨지 않아야 한다."""
+    calls = _fake_buildhub(monkeypatch, title=[TITLE_ITEM], area=AREA_ITEMS, jijigu=JIJIGU_ITEMS)
+    response = client.post(
+        "/api/listings/lookup-address",
+        json={"address": "서울 성동구 사근동 180-3", "dong_ho": "301호"},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ok"] is True
+    assert not any("동 자료를 찾지 못해" in warning for warning in body["warnings"])
+    assert not any("301동" in warning for warning in body["warnings"])
+    assert body["fields"]["exclusive_area"] == 39.6
+    # 동을 고르지 않고 호수만으로 전유면적을 조회한다.
+    area_calls = [url for url in calls if "getBrExposPubuseAreaInfo" in url]
+    assert area_calls
+    assert "hoNm=301" in area_calls[0]
+    assert "dongNm=" not in area_calls[0]
+
+
+@pytest.mark.parametrize(
+    "dong_ho, expected_dong, expected_ho",
+    [
+        ("301호", None, "301"),
+        ("301", None, "301"),
+        ("103동 701", "103", "701"),
+        ("103동 701호", "103", "701"),
+    ],
+)
+def test_lookup_reads_ho_number_without_ho_letter(
+    client: TestClient, monkeypatch, dong_ho: str, expected_dong: Optional[str], expected_ho: str
+):
+    """'호'를 빼고 숫자만 적어도('301' · '103동 701') 호수를 인식해 전유면적을 조회한다."""
+    calls = _fake_buildhub(monkeypatch, title=[TITLE_ITEM], area=AREA_ITEMS, jijigu=JIJIGU_ITEMS)
+    response = client.post(
+        "/api/listings/lookup-address",
+        json={"address": "서울 성동구 사근동 180-3", "dong_ho": dong_ho},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    area_calls = [url for url in calls if "getBrExposPubuseAreaInfo" in url]
+    assert area_calls, dong_ho
+    assert f"hoNm={expected_ho}" in area_calls[0], area_calls[0]
+    if expected_dong:
+        assert f"dongNm={expected_dong}" in area_calls[0], area_calls[0]
+    else:
+        assert "dongNm=" not in area_calls[0], area_calls[0]
+    # 호수를 인식했으니 "전유면적을 찾지 못했습니다" 경고도 없어야 한다.
+    assert not any("전유면적을 찾지 못했습니다" in warning for warning in body["warnings"])
+    assert body["fields"]["exclusive_area"] == 39.6
+
+
+def test_listings_page_dong_ho_placeholder_explains_both(client: TestClient):
+    client.post("/api/listings/auth/login", json={"password": TEST_PASSWORD})
+    page = client.get("/listings")
+    assert page.status_code == 200
+    assert 'placeholder="예: 103동 701호 또는 301호"' in page.text
+
+
 def test_lookup_falls_back_to_recap_title(client: TestClient, monkeypatch):
     recap = dict(TITLE_ITEM)
     recap.pop("dongNm")

@@ -263,7 +263,7 @@ HTML = """<!DOCTYPE html>
               </div>
               <div class="gen-info" id="lookupInfo" style="min-height:0"></div>
             </div>
-            <label class="fld"><span>동 / 호수</span><input name="dong_ho" id="dong_ho" placeholder="103동 701호"></label>
+            <label class="fld"><span>동 / 호수</span><input name="dong_ho" id="dong_ho" placeholder="예: 103동 701호 또는 301호"></label>
             <label class="fld"><span>해당층</span><input name="floor" id="floor" placeholder="3 (반지하·옥탑도 그대로)"></label>
             <label class="fld"><span>총층수</span><input name="total_floors" id="total_floors" placeholder="5"></label>
             <label class="fld"><span>방향</span><select name="direction" id="direction">__DIRECTIONS__</select></label>

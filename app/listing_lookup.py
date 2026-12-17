@@ -513,7 +513,10 @@ def _match_dong(items: list[dict], dong_ho: str) -> tuple[Optional[dict], list[s
     warnings: list[str] = []
     if not items:
         return None, warnings
-    target = re.sub(r"[^0-9]", "", (dong_ho or "").split("동")[0]) if dong_ho else ""
+    # "동"이 적혀 있을 때만 동 번호를 뽑는다. 빌라처럼 "301호"만 적으면 동을 고르지 않고
+    # 첫 번째 표제부(동 이름이 없는 건물)로 조용히 넘어간다.
+    dong_ho = (dong_ho or "").strip()
+    target = re.sub(r"[^0-9]", "", dong_ho.split("동")[0]) if "동" in dong_ho else ""
     if target:
         for item in items:
             name = _pick(item, ("dongNm", "dongNmVal"))
@@ -637,9 +640,11 @@ def lookup_address(address: str, dong_ho: str = "", include_recap: bool = True) 
     exclusive_area: Optional[float] = None
     common_area: Optional[float] = None
     if building_item is not None and codes.get("dong_ho"):
+        # "103동 701호" · "103동 701" · "301호" · "301" 모두 받는다.
+        # "동" 뒤의 첫 숫자를 호수로 본다.
         dong_part = codes["dong_ho"].split("동")[0].strip() if "동" in codes["dong_ho"] else ""
         ho_part = ""
-        match = re.search(r"(\d+)\s*호", codes["dong_ho"])
+        match = re.search(r"(\d+)", codes["dong_ho"].split("동")[-1])
         if match:
             ho_part = match.group(1)
         area_query = query(
