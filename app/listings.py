@@ -872,9 +872,14 @@ class ResetConfirmIn(BaseModel):
 
 
 class LookupAddressIn(BaseModel):
-    """주소 자동 조회 입력(주소 + 동/호수)."""
+    """주소 자동 조회 입력(주소 + 동 + 호수).
+
+    매물장은 `dong`·`ho` 두 칸으로 보내고, `dong_ho` 는 예전 버전·확장프로그램 호환으로 남긴다.
+    """
 
     address: str = Field(default="", max_length=300)
+    dong: str = Field(default="", max_length=30)
+    ho: str = Field(default="", max_length=30)
     dong_ho: str = Field(default="", max_length=60)
 
 
@@ -1072,7 +1077,12 @@ def lookup_address(payload: LookupAddressIn) -> dict:
     if not address:
         raise HTTPException(status_code=422, detail="주소를 먼저 적어 주세요.")
     try:
-        return listing_lookup.lookup_address(address, (payload.dong_ho or "").strip())
+        return listing_lookup.lookup_address(
+            address,
+            (payload.dong_ho or "").strip(),
+            dong=payload.dong or "",
+            ho=payload.ho or "",
+        )
     except listing_lookup.LookupError_ as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 

@@ -1084,11 +1084,68 @@ def test_lookup_reads_ho_number_without_ho_letter(
     assert body["fields"]["exclusive_area"] == 39.6
 
 
-def test_listings_page_dong_ho_placeholder_explains_both(client: TestClient):
+def test_listings_page_splits_dong_and_ho_inputs(client: TestClient):
+    """동과 호수를 따로 받는 두 칸(동·호수)을 쓴다 — 예전 한 칸(dong_ho)은 없어진다."""
     client.post("/api/listings/auth/login", json={"password": TEST_PASSWORD})
     page = client.get("/listings")
     assert page.status_code == 200
-    assert 'placeholder="예: 103동 701호 또는 301호"' in page.text
+    assert 'id="dong_name"' in page.text
+    assert 'id="ho_name"' in page.text
+    assert 'placeholder="없으면 비움 (예: 103)"' in page.text
+    assert 'placeholder="예: 301"' in page.text
+    assert 'id="dong_ho"' not in page.text
+    # 저장·조회 때는 두 칸을 하나로 합쳐 보낸다(DB dong_ho 컬럼·확장프로그램 호환).
+    assert "joinDongHo" in page.text
+    assert "splitDongHo" in page.text
+
+
+def test_combine_dong_ho_makes_one_string():
+    """'103' + '301' → '103동 301호'. 동이 없으면 '301호', 이미 붙은 말은 중복하지 않는다."""
+    assert listing_lookup.combine_dong_ho("103", "301") == "103동 301호"
+    assert listing_lookup.combine_dong_ho("103동", "301호") == "103동 301호"
+    assert listing_lookup.combine_dong_ho("", "301") == "301호"
+    assert listing_lookup.combine_dong_ho("", "301호") == "301호"
+    assert listing_lookup.combine_dong_ho("103", "") == "103동"
+    assert listing_lookup.combine_dong_ho("", "") == ""
+    assert listing_lookup.combine_dong_ho(" 103 ", " 301 ") == "103동 301호"
+
+
+@pytest.mark.parametrize(
+    "payload, expected_dong, expected_ho",
+    [
+        ({"dong": "103", "ho": "701"}, "103", "701"),
+        ({"dong": "103동", "ho": "701호"}, "103", "701"),
+        ({"ho": "301"}, None, "301"),
+        ({"ho": "301호"}, None, "301"),
+        ({"dong": "", "ho": "301"}, None, "301"),
+        ({"dong": "103", "ho": ""}, "103", ""),
+    ],
+)
+def test_lookup_accepts_separate_dong_and_ho(
+    client: TestClient, monkeypatch, payload: dict, expected_dong: Optional[str], expected_ho: str
+):
+    """동·호수를 따로 보내면 그대로 조회에 쓰고, '301'·'301호' 모두 호수 301로 읽는다."""
+    calls = _fake_buildhub(monkeypatch, title=[TITLE_ITEM], area=AREA_ITEMS, jijigu=JIJIGU_ITEMS)
+    response = client.post(
+        "/api/listings/lookup-address",
+        json={"address": "서울 성동구 사근동 180-3", **payload},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    # 동을 비우면 동을 찾지 못했다는 오인 경고가 뜨지 않는다.
+    assert not any("동 자료를 찾지 못해" in warning for warning in body["warnings"]), body["warnings"]
+    area_calls = [url for url in calls if "getBrExposPubuseAreaInfo" in url]
+    if expected_dong:
+        assert area_calls, payload
+        assert f"dongNm={expected_dong}" in area_calls[0], area_calls[0]
+    if expected_ho:
+        assert area_calls, payload
+        assert f"hoNm={expected_ho}" in area_calls[0], area_calls[0]
+        assert not any("전유면적을 찾지 못했습니다" in warning for warning in body["warnings"])
+        assert body["fields"]["exclusive_area"] == 39.6
+    else:
+        assert area_calls, payload
+        assert "hoNm=" not in area_calls[0], area_calls[0]
 
 
 def test_lookup_falls_back_to_recap_title(client: TestClient, monkeypatch):

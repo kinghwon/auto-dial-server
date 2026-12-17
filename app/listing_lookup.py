@@ -594,8 +594,41 @@ def _params(codes: dict, **extra) -> dict:
     return params
 
 
-def lookup_address(address: str, dong_ho: str = "", include_recap: bool = True) -> dict:
-    """주소 → 건축물대장·토지이용 요약. 실패는 `LookupError_`(한국어 메시지)."""
+def _strip_suffix(value: str, suffix: str) -> str:
+    text = str(value or "").strip()
+    if text.endswith(suffix):
+        text = text[: -len(suffix)].strip()
+    return text
+
+
+def combine_dong_ho(dong: str = "", ho: str = "") -> str:
+    """동·호수 칸을 DB `dong_ho` 한 칸으로 합친다(“103”+“301” → “103동 301호”).
+
+    이미 “동”·“호”가 붙어 있어도 중복해 붙이지 않는다.
+    """
+    dong_text = _strip_suffix(dong, "동")
+    ho_text = _strip_suffix(ho, "호")
+    parts: list[str] = []
+    if dong_text:
+        parts.append(f"{dong_text}동")
+    if ho_text:
+        parts.append(f"{ho_text}호")
+    return " ".join(parts)
+
+
+def lookup_address(
+    address: str,
+    dong_ho: str = "",
+    include_recap: bool = True,
+    dong: str = "",
+    ho: str = "",
+) -> dict:
+    """주소 → 건축물대장·토지이용 요약. 실패는 `LookupError_`(한국어 메시지).
+
+    `dong`·`ho` 를 따로 받으면 그 둘로 `dong_ho` 를 만든다(동이 없으면 호수만).
+    """
+    if (dong or "").strip() or (ho or "").strip():
+        dong_ho = combine_dong_ho(dong, ho)
     codes = parse_address(address, dong_ho)
     warnings: list[str] = []
 

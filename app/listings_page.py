@@ -113,6 +113,8 @@ HTML = """<!DOCTYPE html>
   textarea{resize:vertical;line-height:1.55}
   label.fld{display:flex;flex-direction:column;gap:3px;min-width:0}
   label.fld > span{font-size:11.5px;font-weight:700;color:var(--muted);letter-spacing:.1px}
+  label.fld .two{display:flex;gap:6px;min-width:0}
+  label.fld .two input{min-width:0}
   .btn{background:#fff;border:1px solid var(--line-strong);color:#3c4a60;padding:8px 13px;border-radius:9px;font-weight:700}
   .btn:hover{border-color:#b9c5d8;color:var(--text)}
   .btn.primary{background:var(--primary);border-color:var(--primary);color:#fff}
@@ -263,7 +265,9 @@ HTML = """<!DOCTYPE html>
               </div>
               <div class="gen-info" id="lookupInfo" style="min-height:0"></div>
             </div>
-            <label class="fld"><span>동 / 호수</span><input name="dong_ho" id="dong_ho" placeholder="예: 103동 701호 또는 301호"></label>
+            <label class="fld"><span>동 / 호수</span>
+              <div class="two"><input name="dong_name" id="dong_name" placeholder="없으면 비움 (예: 103)"><input name="ho_name" id="ho_name" placeholder="예: 301"></div>
+            </label>
             <label class="fld"><span>해당층</span><input name="floor" id="floor" placeholder="3 (반지하·옥탑도 그대로)"></label>
             <label class="fld"><span>총층수</span><input name="total_floors" id="total_floors" placeholder="5"></label>
             <label class="fld"><span>방향</span><select name="direction" id="direction">__DIRECTIONS__</select></label>
@@ -507,6 +511,29 @@ function setValue(name, value) {
   el.value = (value === null || value === undefined) ? '' : value;
 }
 
+/* 동·호수 칸을 따로 받아 DB `dong_ho` 한 칸("103동 301호")으로 합친다. */
+function splitDongHo(value) {
+  const raw = String(value === null || value === undefined ? '' : value).trim();
+  if (!raw) return {dong: '', ho: ''};
+  if (raw.indexOf('동') !== -1) {
+    const parts = raw.split('동');
+    return {dong: parts[0].trim(), ho: parts.slice(1).join('동').replace(/호/g, '').trim()};
+  }
+  return {dong: '', ho: raw.replace(/호/g, '').trim()};
+}
+
+/* 끝에 붙은 '동'·'호'를 떼고 앞뒤 공백을 지운다("103동"→"103"). */
+function stripDongHoSuffix(value, suffix) {
+  const text = String(value === null || value === undefined ? '' : value).trim();
+  return text.endsWith(suffix) ? text.slice(0, -suffix.length).trim() : text;
+}
+
+function joinDongHo(dong, ho) {
+  const d = stripDongHoSuffix(dong, '동');
+  const h = stripDongHoSuffix(ho, '호');
+  return [d ? d + '동' : '', h ? h + '호' : ''].filter(Boolean).join(' ');
+}
+
 function clearForm() {
   state.current = null;
   state.photos = [];
@@ -532,9 +559,12 @@ function clearForm() {
 }
 
 function fillForm(item) {
-  ['title','listing_type','trade_type','address','dong_ho','floor','total_floors','direction','direction_basis',
+  ['title','listing_type','trade_type','address','floor','total_floors','direction','direction_basis',
    'rooms','bathrooms','exclusive_area','supply_area','deposit','monthly_rent','mgmt_fee','approval_date','parking',
    'elevator','move_in_date','is_illegal_building','description','memo'].forEach((key) => setValue(key, item[key]));
+  const dongHo = splitDongHo(item.dong_ho);
+  setValue('dong_name', dongHo.dong);
+  setValue('ho_name', dongHo.ho);
   $('mgmt_is_fixed').checked = !!item.mgmt_is_fixed;
   document.querySelectorAll('input[name=option]').forEach((box) => { box.checked = (item.options || []).includes(box.value); });
   $('mgmtList').innerHTML = '';
@@ -570,7 +600,7 @@ function collectForm() {
     listing_type: $('listing_type').value,
     trade_type: $('trade_type').value,
     address: $('address').value.trim(),
-    dong_ho: $('dong_ho').value.trim(),
+    dong_ho: joinDongHo($('dong_name').value, $('ho_name').value),
     floor: $('floor').value.trim(),
     total_floors: $('total_floors').value.trim(),
     direction: $('direction').value,
@@ -638,7 +668,7 @@ async function lookupAddress() {
   try {
     const result = await api('/api/listings/lookup-address', {
       method: 'POST',
-      body: JSON.stringify({address: address, dong_ho: $('dong_ho').value.trim()})
+      body: JSON.stringify({address: address, dong: $('dong_name').value.trim(), ho: $('ho_name').value.trim(), dong_ho: joinDongHo($('dong_name').value, $('ho_name').value)})
     });
     const filled = applyLookup(result);
     const parts = [];
