@@ -5,13 +5,19 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
+import time
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app import config, db
+from app import config, db, listings_auth
 from app.main import app
+
+# 테스트 전용 비밀번호(실제 매물장 비밀번호가 아니다 — 테스트는 이 값을 스스로 정해 쓴다).
+TEST_PASSWORD = "test-pass-2601"
+TEST_PASSWORD_NEW = "test-pass-2602"
 
 PNG_1PX = bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
@@ -52,23 +58,44 @@ LAND_USE_TEXT = """토지이용계획확인서
 
 @pytest.fixture(autouse=True)
 def isolate(tmp_path, monkeypatch):
-    """매 테스트마다 빈 DB·빈 미디어 폴더를 쓴다(실데이터·실서버 접근 없음)."""
+    """매 테스트마다 빈 DB·빈 미디어 폴더·빈 비밀번호 파일을 쓴다(실데이터·실서버 접근 없음)."""
     monkeypatch.setattr(config, "DB_PATH", tmp_path / "test.db")
     monkeypatch.setattr(config, "MEDIA_DIR", tmp_path / "media")
     monkeypatch.setattr(config, "LISTING_PHOTO_DIR", tmp_path / "media" / "listings")
+    monkeypatch.setattr(config, "LISTINGS_AUTH_PATH", tmp_path / "listings_auth.json")
+    # 테스트에서는 PBKDF2 반복을 줄여 빠르게 돈다(실서버는 260,000회).
+    monkeypatch.setattr(config, "LISTINGS_AUTH_ITERATIONS", 1000)
     monkeypatch.setattr(config, "SCHEDULER_ENABLED", False)
     monkeypatch.setattr(config, "GMAIL_OTP_ENABLED", False)
     monkeypatch.setattr(config, "API_KEY", "")
     # 테스트가 실제 인터넷(지오코딩)에 나가지 않도록 끈다.
     monkeypatch.setattr(config, "LISTING_GEOCODE_ENABLED", False)
+    listings_auth.reset_runtime_state()
     db.init_db()
+    listings_auth.set_password(TEST_PASSWORD)
     yield
+    listings_auth.reset_runtime_state()
 
 
 @pytest.fixture()
 def client():
+    """비밀번호로 로그인한 브라우저(세션 쿠키가 붙은 TestClient)."""
+    with TestClient(app) as test_client:
+        response = test_client.post("/api/listings/auth/login", json={"password": TEST_PASSWORD})
+        assert response.status_code == 200, response.text
+        yield test_client
+
+
+@pytest.fixture()
+def anon_client():
+    """로그인하지 않은 브라우저/도구(잠금 확인용)."""
     with TestClient(app) as test_client:
         yield test_client
+
+
+def login_header(password: str = TEST_PASSWORD) -> dict:
+    """확장프로그램처럼 헤더로 비밀번호를 보내는 요청."""
+    return {"X-Listings-Password": password}
 
 
 def make_listing(client: TestClient, **overrides) -> dict:
@@ -575,3 +602,274 @@ def test_geocode_keyword_fallback_is_offline():
     assert stations, "가까운 역이 하나는 잡혀야 한다"
     assert stations[0]["walk_min"] >= 1
     assert stations[0]["distance_m"] < 2000
+
+
+# --------------------------------------------------------------------------
+# 비밀번호 잠금 · 로그인 · 변경 · 텔레그램 초기화
+# --------------------------------------------------------------------------
+def _set_telegram(token: str = "bot-token", chat_id: str = "123456789") -> None:
+    conn = db.connect()
+    try:
+        db.set_setting(conn, "telegram_bot_token", token)
+        db.set_setting(conn, "telegram_chat_id", chat_id)
+    finally:
+        conn.close()
+
+
+def _fake_telegram(monkeypatch, sent: dict, ok: bool = True, error=None) -> None:
+    def fake_send(token, chat_id, text, timeout=10.0):
+        sent["token"] = token
+        sent["chat_id"] = chat_id
+        sent["text"] = text
+        return ok, error
+
+    monkeypatch.setattr(listings_auth.telegram_client, "send_message", fake_send)
+
+
+def test_auth_file_keeps_initial_password_as_hash(tmp_path, monkeypatch):
+    """설정 파일이 없으면 처음 비밀번호의 '해시'로 만들고, 파일은 600 이다(평문 없음)."""
+    path = tmp_path / "fresh-listings-auth.json"
+    monkeypatch.setattr(config, "LISTINGS_AUTH_PATH", path)
+    listings_auth.reset_runtime_state()
+
+    data = listings_auth.load_config()
+
+    assert data["password_hash"] == listings_auth.INITIAL_PASSWORD_HASH
+    assert data["password_hash"].startswith("pbkdf2_sha256$")
+    assert data["session_secret"]
+    saved = path.read_text(encoding="utf-8")
+    assert "pbkdf2_sha256$" in saved
+    assert oct(path.stat().st_mode)[-3:] == "600"
+    assert listings_auth.is_initial_password() is True
+
+
+def test_api_is_locked_without_password(anon_client: TestClient):
+    response = anon_client.get("/api/listings")
+    assert response.status_code == 401
+    assert "비밀번호" in response.json()["detail"]
+
+
+def test_other_dashboard_apis_are_not_locked(anon_client: TestClient):
+    """매물장만 잠근다 — 대시보드·기기·스케줄·앱 배포 API 는 그대로 열려 있어야 한다."""
+    assert anon_client.get("/api/health").status_code == 200
+    assert anon_client.get("/api/apps").status_code == 200
+    from app.main import app as _app
+
+    paths = {path for path in _app.openapi()["paths"] if path.startswith("/api/listings")}
+    assert "/api/listings" in paths
+
+
+def test_login_page_when_locked_and_listings_when_logged_in(anon_client: TestClient, client: TestClient):
+    locked = anon_client.get("/listings")
+    assert locked.status_code == 200
+    assert 'id="pw"' in locked.text
+    assert "비밀번호를 잊으셨나요" in locked.text
+
+    opened = client.get("/listings")
+    assert opened.status_code == 200
+    assert "미래부동산 매물장" in opened.text
+    assert "🔑 비밀번호 변경" in opened.text
+
+
+def test_login_success_and_failure(anon_client: TestClient):
+    wrong = anon_client.post("/api/listings/auth/login", json={"password": "wrong-password"})
+    assert wrong.status_code == 401
+    assert anon_client.get("/api/listings").status_code == 401
+
+    right = anon_client.post("/api/listings/auth/login", json={"password": TEST_PASSWORD})
+    assert right.status_code == 200
+    body = right.json()
+    assert body["ok"] is True and body["token"]
+    cookie = right.headers.get("set-cookie", "")
+    assert "listings_session=" in cookie
+    assert "HttpOnly" in cookie
+    assert "SameSite=lax" in cookie.lower().replace("samesite=lax", "SameSite=lax")
+    assert anon_client.get("/api/listings").status_code == 200
+
+
+def test_password_header_authenticates(anon_client: TestClient):
+    assert anon_client.get("/api/listings", headers=login_header()).status_code == 200
+    assert anon_client.get("/api/listings", headers=login_header("nope")).status_code == 401
+
+
+def test_bearer_token_authenticates(anon_client: TestClient):
+    token = anon_client.post("/api/listings/auth/login", json={"password": TEST_PASSWORD}).json()["token"]
+    with TestClient(app) as fresh:
+        assert fresh.get("/api/listings").status_code == 401
+        assert fresh.get("/api/listings", headers={"Authorization": f"Bearer {token}"}).status_code == 200
+        assert fresh.get("/api/listings", headers={"Authorization": "Bearer v1.1.deadbeef"}).status_code == 401
+
+
+def test_auth_status_reports_lock_and_telegram(anon_client: TestClient):
+    body = anon_client.get("/api/listings/auth/status").json()
+    assert body["locked"] is True
+    assert body["authenticated"] is False
+    assert body["telegram_configured"] is False
+    assert body["initial_password"] is False  # 테스트는 처음 비밀번호를 바꿔 쓴다
+
+    anon_client.post("/api/listings/auth/login", json={"password": TEST_PASSWORD})
+    assert anon_client.get("/api/listings/auth/status").json()["authenticated"] is True
+
+
+def test_change_password_flow(anon_client: TestClient):
+    old_token = anon_client.post("/api/listings/auth/login", json={"password": TEST_PASSWORD}).json()["token"]
+
+    wrong = anon_client.post(
+        "/api/listings/auth/change-password",
+        json={"current_password": "not-current", "new_password": TEST_PASSWORD_NEW},
+    )
+    assert wrong.status_code == 400
+    short = anon_client.post(
+        "/api/listings/auth/change-password",
+        json={"current_password": TEST_PASSWORD, "new_password": "123"},
+    )
+    assert short.status_code == 422
+
+    changed = anon_client.post(
+        "/api/listings/auth/change-password",
+        json={"current_password": TEST_PASSWORD, "new_password": TEST_PASSWORD_NEW},
+    )
+    assert changed.status_code == 200
+    assert changed.json()["ok"] is True
+
+    with TestClient(app) as fresh:
+        # 비밀번호를 바꾸면 이전에 받은 토큰(다른 기기 세션)은 무효가 된다.
+        assert fresh.get("/api/listings", headers={"Authorization": f"Bearer {old_token}"}).status_code == 401
+        # 옛 비밀번호는 더 이상 통하지 않고, 새 비밀번호로는 들어간다.
+        assert fresh.post("/api/listings/auth/login", json={"password": TEST_PASSWORD}).status_code == 401
+        assert fresh.post("/api/listings/auth/login", json={"password": TEST_PASSWORD_NEW}).status_code == 200
+
+
+def test_change_password_requires_login(anon_client: TestClient):
+    response = anon_client.post(
+        "/api/listings/auth/change-password",
+        json={"current_password": TEST_PASSWORD, "new_password": TEST_PASSWORD_NEW},
+    )
+    assert response.status_code == 401
+
+
+def test_logout_clears_cookie(anon_client: TestClient):
+    anon_client.post("/api/listings/auth/login", json={"password": TEST_PASSWORD})
+    assert anon_client.get("/api/listings").status_code == 200
+    response = anon_client.post("/api/listings/auth/logout")
+    assert response.status_code == 200
+    assert anon_client.get("/api/listings").status_code == 401
+
+
+def test_reset_request_without_telegram_gives_ssh_hint(anon_client: TestClient):
+    body = anon_client.post("/api/listings/auth/reset/request").json()
+    assert body["ok"] is False
+    assert body["configured"] is False
+    assert "systemctl restart auto-dial-server" in body["message"]
+    assert "sudo rm -f" in body["message"]
+
+
+def test_reset_code_sent_and_password_reset(anon_client: TestClient, monkeypatch):
+    sent: dict = {}
+    _fake_telegram(monkeypatch, sent)
+    _set_telegram(chat_id="987654321")
+
+    requested = anon_client.post("/api/listings/auth/reset/request")
+    assert requested.status_code == 200
+    body = requested.json()
+    assert body["ok"] is True and body["configured"] is True
+    assert body["expires_in"] == 300
+    assert sent["chat_id"] == "987654321"
+    code = re.search(r"인증번호: (\d{6})", sent["text"]).group(1)
+
+    wrong_code = "000000" if code != "000000" else "111111"
+    bad = anon_client.post(
+        "/api/listings/auth/reset/confirm",
+        json={"code": wrong_code, "new_password": TEST_PASSWORD_NEW},
+    )
+    assert bad.status_code == 400
+
+    short = anon_client.post(
+        "/api/listings/auth/reset/confirm",
+        json={"code": code, "new_password": "123"},
+    )
+    assert short.status_code == 422
+
+    done = anon_client.post(
+        "/api/listings/auth/reset/confirm",
+        json={"code": code, "new_password": TEST_PASSWORD_NEW},
+    )
+    assert done.status_code == 200
+    assert done.json()["token"]
+
+    with TestClient(app) as fresh:
+        assert fresh.post("/api/listings/auth/login", json={"password": TEST_PASSWORD_NEW}).status_code == 200
+        assert fresh.post("/api/listings/auth/login", json={"password": TEST_PASSWORD}).status_code == 401
+    # 한 번 쓴 인증번호는 다시 쓸 수 없다.
+    again = anon_client.post(
+        "/api/listings/auth/reset/confirm",
+        json={"code": code, "new_password": TEST_PASSWORD},
+    )
+    assert again.status_code == 400
+
+
+def test_reset_request_cooldown(anon_client: TestClient, monkeypatch):
+    sent: dict = {}
+    _fake_telegram(monkeypatch, sent)
+    _set_telegram()
+    assert anon_client.post("/api/listings/auth/reset/request").status_code == 200
+    second = anon_client.post("/api/listings/auth/reset/request")
+    assert second.status_code == 429
+    assert "Retry-After" in second.headers or "retry-after" in {key.lower() for key in second.headers}
+
+
+def test_reset_code_expires(anon_client: TestClient, monkeypatch):
+    sent: dict = {}
+    _fake_telegram(monkeypatch, sent)
+    _set_telegram()
+    anon_client.post("/api/listings/auth/reset/request")
+    code = re.search(r"인증번호: (\d{6})", sent["text"]).group(1)
+    listings_auth._reset_state["expires_at"] = time.time() - 1
+    expired = anon_client.post(
+        "/api/listings/auth/reset/confirm",
+        json={"code": code, "new_password": TEST_PASSWORD_NEW},
+    )
+    assert expired.status_code == 400
+    assert "만료" in expired.json()["detail"]
+
+
+def test_reset_send_failure_returns_502(anon_client: TestClient, monkeypatch):
+    _fake_telegram(monkeypatch, {}, ok=False, error="HTTP 401: Unauthorized")
+    _set_telegram()
+    response = anon_client.post("/api/listings/auth/reset/request")
+    assert response.status_code == 502
+    assert "텔레그램" in response.json()["detail"]
+
+
+def test_photo_url_signature_allows_img_without_login(client: TestClient, anon_client: TestClient):
+    listing = make_listing(client)
+    uploaded = client.post(
+        f"/api/listings/{listing['id']}/photos",
+        files=[("files", ("a.png", PNG_1PX, "image/png"))],
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    photo = uploaded.json()["photos"][0]
+    assert "k=" in photo["url"]
+
+    assert anon_client.get(photo["url"]).status_code == 200
+    plain = f"/api/listings/{listing['id']}/photos/{photo['name']}"
+    assert anon_client.get(plain).status_code == 401
+    assert anon_client.get(photo["url"].replace("k=", "k=0")).status_code == 401
+    # 비밀번호를 바꾸면 예전 사진 주소(서명)는 무효가 된다.
+    client.post(
+        "/api/listings/auth/change-password",
+        json={"current_password": TEST_PASSWORD, "new_password": TEST_PASSWORD_NEW},
+    )
+    assert anon_client.get(photo["url"]).status_code == 401
+
+
+def test_login_page_javascript_is_valid(anon_client: TestClient):
+    """잠금 화면(로그인·초기화) 스크립트도 문법 오류 없이 뜨는지."""
+    esprima = pytest.importorskip("esprima")
+    html = anon_client.get("/listings").text
+    scripts = re.findall(r"<script>(.*?)</script>", html, re.S)
+    assert scripts
+    for script in scripts:
+        esprima.parseScript(script)
+    assert "auth/reset/request" in html
+    assert "auth/reset/confirm" in html

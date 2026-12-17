@@ -34,13 +34,14 @@ import json
 import logging
 import sqlite3
 import threading
+import time
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from . import config, db, listing_ad, listing_photos, listing_records
+from . import config, db, listing_ad, listing_photos, listing_records, listings_auth
 from .timeutil import now_iso
 
 logger = logging.getLogger("auto-dialer.listings")
@@ -290,6 +291,21 @@ def _mgmt_items(value: Any) -> list[dict]:
     return items[:30]
 
 
+def _signed_photos(items: Optional[list[dict]]) -> list[dict]:
+    """사진 목록의 주소마다 `?k=` 서명을 붙인다.
+
+    `<img>`·`<a>` 는 헤더를 보낼 수 없어서, 서명이 붙은 주소만 있으면 비밀번호 없이도
+    그 사진 한 장을 읽을 수 있다(주소를 아는 사람만 · 비밀번호를 바꾸면 무효).
+    """
+    signed: list[dict] = []
+    for item in items or []:
+        entry = dict(item)
+        if entry.get("url"):
+            entry["url"] = listings_auth.signed_media_url(str(entry["url"]))
+        signed.append(entry)
+    return signed
+
+
 def listing_dict(row: sqlite3.Row, photos: Optional[list[dict]] = None, documents: Optional[dict] = None) -> dict:
     """DB 행 → API 응답(화면·확장프로그램이 바로 쓰는 형태).
 
@@ -325,7 +341,7 @@ def listing_dict(row: sqlite3.Row, photos: Optional[list[dict]] = None, document
         "memo": row["memo"] or "",
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
-        "photos": list(photos) if photos is not None else listing_photos.photo_list(row["id"]),
+        "photos": _signed_photos(photos if photos is not None else listing_photos.photo_list(row["id"])),
         "public_records": listing_records.merge_public_records(_json_dict(row["public_records"])),
     }
     data["photo_count"] = len(data["photos"])
@@ -765,7 +781,52 @@ def require_api_key(x_api_key: Optional[str] = Header(default=None, alias="X-API
         raise HTTPException(status_code=401, detail="API 키가 필요합니다. X-API-Key 헤더를 확인하세요.")
 
 
+def require_listings_auth(
+    request: Request,
+    x_listings_password: Optional[str] = Header(default=None, alias="X-Listings-Password"),
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
+) -> None:
+    """매물장 비밀번호 잠금 — 세션 쿠키 · X-Listings-Password 헤더 · Bearer 토큰."""
+    if listings_auth.is_authenticated(request, x_listings_password, authorization):
+        return
+    raise HTTPException(
+        status_code=401,
+        detail="매물장 비밀번호가 필요합니다. /listings 에서 로그인하거나 X-Listings-Password 헤더를 보내세요.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def require_listings_media(
+    request: Request,
+    k: Optional[str] = Query(default=None, description="사진 주소에 붙는 서명"),
+    x_listings_password: Optional[str] = Header(default=None, alias="X-Listings-Password"),
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
+) -> None:
+    """사진·문서 원본 — <img>·<a> 도 쓸 수 있게 주소 서명(`?k=`)까지 허용한다."""
+    if listings_auth.is_authenticated(request, x_listings_password, authorization):
+        return
+    if listings_auth.check_media_token(request.url.path, k):
+        return
+    raise HTTPException(status_code=401, detail="매물장 비밀번호가 필요합니다.")
+
+
+# 로그인 전에도 열려 있어야 하는 곳(로그인·상태·초기화, 그리고 사무소 정보만 있는 /meta).
 router = APIRouter(prefix="/api/listings", tags=["listings"], dependencies=[Depends(require_api_key)])
+auth_router = APIRouter(
+    prefix="/api/listings/auth", tags=["listings-auth"], dependencies=[Depends(require_api_key)]
+)
+# 비밀번호를 확인해야 하는 API
+protected = APIRouter(
+    prefix="/api/listings",
+    tags=["listings"],
+    dependencies=[Depends(require_api_key), Depends(require_listings_auth)],
+)
+# 사진·문서 원본(주소 서명 허용)
+media_router = APIRouter(
+    prefix="/api/listings",
+    tags=["listings"],
+    dependencies=[Depends(require_api_key), Depends(require_listings_media)],
+)
 page_router = APIRouter(include_in_schema=False)
 
 
@@ -793,7 +854,153 @@ def listings_meta() -> dict:
     }
 
 
-@router.get("")
+# --------------------------------------------------------------------------
+# 비밀번호 잠금 — 로그인 · 변경 · 분실 초기화
+# --------------------------------------------------------------------------
+class LoginIn(BaseModel):
+    password: str = Field(default="", max_length=200)
+
+
+class ChangePasswordIn(BaseModel):
+    current_password: str = Field(default="", max_length=200)
+    new_password: str = Field(default="", max_length=200)
+
+
+class ResetConfirmIn(BaseModel):
+    code: str = Field(default="", max_length=12)
+    new_password: str = Field(default="", max_length=200)
+
+
+# 로그인 실패가 잠긴 횟수 — 같은 주소에서 10분에 10번 넘게 틀리면 잠시 막는다.
+LOGIN_FAIL_WINDOW_SEC = 600
+LOGIN_FAIL_LIMIT = 10
+_login_failures: dict[str, list[float]] = {}
+_login_lock = threading.Lock()
+
+
+def _client_key(request: Request) -> str:
+    forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    return forwarded or (request.client.host if request.client else "-")
+
+
+def _check_login_throttle(request: Request) -> None:
+    now = time.time()
+    key = _client_key(request)
+    with _login_lock:
+        recent = [stamp for stamp in _login_failures.get(key, []) if now - stamp < LOGIN_FAIL_WINDOW_SEC]
+        _login_failures[key] = recent
+        if len(recent) >= LOGIN_FAIL_LIMIT:
+            raise HTTPException(
+                status_code=429,
+                detail="비밀번호를 여러 번 틀렸습니다. 10분 뒤에 다시 시도하세요.",
+                headers={"Retry-After": "600"},
+            )
+
+
+def _note_login_failure(request: Request) -> None:
+    now = time.time()
+    key = _client_key(request)
+    with _login_lock:
+        recent = [stamp for stamp in _login_failures.get(key, []) if now - stamp < LOGIN_FAIL_WINDOW_SEC]
+        recent.append(now)
+        _login_failures[key] = recent
+
+
+def _clear_login_failures(request: Request) -> None:
+    with _login_lock:
+        _login_failures.pop(_client_key(request), None)
+
+
+def _login_response(request: Request, extra: Optional[dict] = None) -> JSONResponse:
+    """로그인 성공 응답 — 세션 쿠키를 싣고 토큰도 함께 돌려준다(확장프로그램·앱용)."""
+    token, expires_at = listings_auth.make_token()
+    data = dict(extra or {})
+    data.update(
+        {
+            "ok": True,
+            "token": token,
+            "expires_at": expires_at,
+            "session_days": int(getattr(config, "LISTINGS_SESSION_DAYS", 30) or 30),
+        }
+    )
+    response = JSONResponse(data)
+    listings_auth.set_session_cookie(response, request, token, expires_at)
+    return response
+
+
+@auth_router.get("/status")
+def auth_status(
+    request: Request,
+    x_listings_password: Optional[str] = Header(default=None, alias="X-Listings-Password"),
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
+) -> dict:
+    """잠금 상태·로그인 여부·텔레그램 설정 여부(로그인 화면·확장프로그램 진단용)."""
+    return {
+        "ok": True,
+        "locked": True,
+        "authenticated": listings_auth.is_authenticated(request, x_listings_password, authorization),
+        "telegram_configured": listings_auth.telegram_configured(),
+        "initial_password": listings_auth.is_initial_password(),
+        "session_days": int(getattr(config, "LISTINGS_SESSION_DAYS", 30) or 30),
+    }
+
+
+@auth_router.post("/login")
+def auth_login(payload: LoginIn, request: Request) -> JSONResponse:
+    """비밀번호 로그인 — 성공하면 30일짜리 세션 쿠키를 준다."""
+    _check_login_throttle(request)
+    password = (payload.password or "").strip()
+    if not password:
+        raise HTTPException(status_code=422, detail="비밀번호를 입력하세요.")
+    if not listings_auth.verify_password(password, listings_auth.password_hash()):
+        _note_login_failure(request)
+        raise HTTPException(status_code=401, detail="비밀번호가 맞지 않습니다.")
+    _clear_login_failures(request)
+    return _login_response(request)
+
+
+@auth_router.post("/logout")
+def auth_logout() -> JSONResponse:
+    """로그아웃 — 브라우저의 세션 쿠키를 지운다."""
+    response = JSONResponse({"ok": True, "message": "로그아웃했습니다."})
+    listings_auth.clear_session_cookie(response)
+    return response
+
+
+@auth_router.post("/reset/request")
+def auth_reset_request() -> dict:
+    """비밀번호 분실 — 텔레그램으로 6자리 인증번호를 보낸다(5분 유효)."""
+    return listings_auth.request_reset_code()
+
+
+@auth_router.post("/reset/confirm")
+def auth_reset_confirm(payload: ResetConfirmIn, request: Request) -> JSONResponse:
+    """인증번호 + 새 비밀번호 → 재설정. 성공하면 바로 로그인 상태로 만든다."""
+    new_password = (payload.new_password or "").strip()
+    listings_auth.confirm_reset(payload.code, new_password)
+    conn = db.connect()
+    try:
+        db.log(conn, "매물장 비밀번호를 텔레그램 인증번호로 재설정했습니다.", "warning", category="listing")
+    finally:
+        conn.close()
+    return _login_response(request, {"message": "비밀번호를 새로 정했습니다."})
+
+
+@auth_router.post("/change-password", dependencies=[Depends(require_listings_auth)])
+def auth_change_password(payload: ChangePasswordIn, request: Request) -> JSONResponse:
+    """비밀번호 변경 — 현재 비밀번호를 확인하고 바꾼다(다른 기기 세션은 모두 무효)."""
+    current = (payload.current_password or "").strip()
+    new_password = (payload.new_password or "").strip()
+    listings_auth.change_password(current, new_password)
+    conn = db.connect()
+    try:
+        db.log(conn, "매물장 비밀번호를 바꿨습니다.", category="listing")
+    finally:
+        conn.close()
+    return _login_response(request, {"message": "비밀번호를 바꿨습니다."})
+
+
+@protected.get("")
 def list_listings(
     q: Optional[str] = Query(default=None, description="제목·주소·동/호수·설명 검색어"),
     listing_type: Optional[str] = None,
@@ -837,7 +1044,7 @@ def list_listings(
     return {"listings": listings, "count": len(listings), "total": int(total or 0)}
 
 
-@router.post("/ad-check")
+@protected.post("/ad-check")
 def ad_check_payload(payload: ListingIn) -> dict:
     """저장하기 전 초안의 표시·광고 필수 항목 점검(매물을 만들지 않는다)."""
     data = normalize_payload(payload)
@@ -853,7 +1060,7 @@ class GenerateAdIn(ListingIn):
     listing_id: Optional[int] = None
 
 
-@router.post("/generate-ad")
+@protected.post("/generate-ad")
 def generate_ad(payload: GenerateAdIn, conn: sqlite3.Connection = Depends(get_conn)) -> dict:
     """매물 주소를 확인해 그에 맞는 홍보 문구를 만든다(저장하지 않는다).
 
@@ -871,7 +1078,7 @@ def generate_ad(payload: GenerateAdIn, conn: sqlite3.Connection = Depends(get_co
     return listing_ad.generate_ad(data, (payload.target or "대학생·직장인").strip())
 
 
-@router.get("/{listing_id}")
+@protected.get("/{listing_id}")
 def get_listing(listing_id: int, conn: sqlite3.Connection = Depends(get_conn)) -> dict:
     ensure_schema(conn)
     row = _fetch(conn, listing_id)
@@ -883,7 +1090,7 @@ def get_listing(listing_id: int, conn: sqlite3.Connection = Depends(get_conn)) -
     }
 
 
-@router.post("")
+@protected.post("")
 def create_listing(payload: ListingIn, conn: sqlite3.Connection = Depends(get_conn)) -> dict:
     """매물 등록. 저장 뒤 표시·광고 점검 결과(check)를 함께 돌려준다."""
     ensure_schema(conn)
@@ -900,8 +1107,8 @@ def create_listing(payload: ListingIn, conn: sqlite3.Connection = Depends(get_co
     return {"ok": True, "listing": result, "check": ad_check(result)}
 
 
-@router.put("/{listing_id}")
-@router.patch("/{listing_id}")
+@protected.put("/{listing_id}")
+@protected.patch("/{listing_id}")
 def update_listing(listing_id: int, payload: ListingIn, conn: sqlite3.Connection = Depends(get_conn)) -> dict:
     """매물 수정. 보내지 않은 항목은 기존 값을 그대로 둔다."""
     ensure_schema(conn)
@@ -920,7 +1127,7 @@ def update_listing(listing_id: int, payload: ListingIn, conn: sqlite3.Connection
     return {"ok": True, "listing": result, "check": ad_check(result)}
 
 
-@router.delete("/{listing_id}")
+@protected.delete("/{listing_id}")
 def delete_listing(listing_id: int, conn: sqlite3.Connection = Depends(get_conn)) -> dict:
     """매물 삭제(행을 지운다 — 필요하면 삭제 전에 화면에서 복사해 둔다)."""
     ensure_schema(conn)
@@ -935,7 +1142,7 @@ def delete_listing(listing_id: int, conn: sqlite3.Connection = Depends(get_conn)
     return {"ok": True, "deleted": listing_id}
 
 
-@router.get("/{listing_id}/ad-check")
+@protected.get("/{listing_id}/ad-check")
 def listing_ad_check(listing_id: int, conn: sqlite3.Connection = Depends(get_conn)) -> dict:
     """저장된 매물의 표시·광고 필수 항목 점검."""
     ensure_schema(conn)
@@ -951,7 +1158,7 @@ def listing_ad_check(listing_id: int, conn: sqlite3.Connection = Depends(get_con
 # --------------------------------------------------------------------------
 # 매물 사진 — `{MEDIA_DIR}/listings/<매물번호>/`
 # --------------------------------------------------------------------------
-@router.post("/{listing_id}/photos")
+@protected.post("/{listing_id}/photos")
 async def upload_listing_photos(
     listing_id: int,
     files: list[UploadFile] = File(..., description="사진 파일(여러 장 가능)"),
@@ -1013,22 +1220,22 @@ async def upload_listing_photos(
     return {
         "ok": bool(saved),
         "added": len(saved),
-        "photos": listing_photos.photo_list(listing_id),
+        "photos": _signed_photos(listing_photos.photo_list(listing_id)),
         "skipped": skipped,
     }
 
 
-@router.get("/{listing_id}/photos")
+@protected.get("/{listing_id}/photos")
 def list_listing_photos(listing_id: int, conn: sqlite3.Connection = Depends(get_conn)) -> dict:
     """매물 사진 목록(파일명·주소·크기)."""
     ensure_schema(conn)
     if _fetch(conn, listing_id) is None:
         raise HTTPException(status_code=404, detail="매물을 찾을 수 없습니다.")
-    items = listing_photos.photo_list(listing_id)
+    items = _signed_photos(listing_photos.photo_list(listing_id))
     return {"photos": items, "count": len(items)}
 
 
-@router.get("/{listing_id}/photos/{filename}")
+@media_router.get("/{listing_id}/photos/{filename}")
 def get_listing_photo(listing_id: int, filename: str, conn: sqlite3.Connection = Depends(get_conn)) -> FileResponse:
     """사진 파일 그대로 내려준다(화면·확장프로그램의 썸네일·자동 첨부용)."""
     ensure_schema(conn)
@@ -1043,7 +1250,7 @@ def get_listing_photo(listing_id: int, filename: str, conn: sqlite3.Connection =
     )
 
 
-@router.delete("/{listing_id}/photos/{filename}")
+@protected.delete("/{listing_id}/photos/{filename}")
 def delete_listing_photo(
     listing_id: int, filename: str, conn: sqlite3.Connection = Depends(get_conn)
 ) -> dict:
@@ -1056,7 +1263,7 @@ def delete_listing_photo(
     with db.transaction(conn):
         conn.execute("UPDATE listings SET updated_at = ? WHERE id = ?", (now_iso(), listing_id))
         db.log(conn, f"매물 사진 삭제: #{listing_id} {filename}", "warning", category="listing")
-    items = listing_photos.photo_list(listing_id)
+    items = _signed_photos(listing_photos.photo_list(listing_id))
     return {"ok": True, "deleted": filename, "photos": items, "count": len(items)}
 
 
@@ -1165,7 +1372,7 @@ def _record_result(
     return result
 
 
-@router.post("/parse-record")
+@protected.post("/parse-record")
 async def parse_record(request: Request, conn: sqlite3.Connection = Depends(get_conn)) -> dict:
     """공적장부 문서(PDF·텍스트·이미지) 또는 붙여넣은 글자에서 핵심 값을 추출한다.
 
@@ -1226,7 +1433,7 @@ async def parse_record(request: Request, conn: sqlite3.Connection = Depends(get_
     return _record_result(conn, listing_id, kind, filename, file_type, data, text)
 
 
-@router.post("/{listing_id}/records")
+@protected.post("/{listing_id}/records")
 async def upload_record(
     listing_id: int,
     kind: str = Form(default=""),
@@ -1249,7 +1456,7 @@ async def upload_record(
     return _record_result(conn, listing_id, kind, file.filename or "document", file.content_type or "", data, "")
 
 
-@router.get("/{listing_id}/records")
+@protected.get("/{listing_id}/records")
 def list_records(listing_id: int, conn: sqlite3.Connection = Depends(get_conn)) -> dict:
     """매물의 공적장부 4종 문서 목록과 요약."""
     ensure_schema(conn)
@@ -1267,7 +1474,7 @@ def list_records(listing_id: int, conn: sqlite3.Connection = Depends(get_conn)) 
     }
 
 
-@router.get("/{listing_id}/records/{kind}/{filename}")
+@media_router.get("/{listing_id}/records/{kind}/{filename}")
 def get_record_document(
     listing_id: int, kind: str, filename: str, conn: sqlite3.Connection = Depends(get_conn)
 ) -> FileResponse:
@@ -1284,7 +1491,7 @@ def get_record_document(
     )
 
 
-@router.delete("/{listing_id}/records/{kind}/{filename}")
+@protected.delete("/{listing_id}/records/{kind}/{filename}")
 def delete_record_document(
     listing_id: int, kind: str, filename: str, conn: sqlite3.Connection = Depends(get_conn)
 ) -> dict:
@@ -1299,8 +1506,10 @@ def delete_record_document(
 
 
 @page_router.get("/listings")
-def listings_page():
-    """매물장 웹 페이지(등록·수정·삭제·검색 + 표시·광고 점검)."""
+def listings_page(request: Request):
+    """매물장 웹 페이지 — 잠겨 있으면 비밀번호 로그인 화면을 보여 준다."""
     from . import listings_page as page
 
-    return page.response()
+    if listings_auth.is_authenticated(request):
+        return page.response()
+    return page.login_response()

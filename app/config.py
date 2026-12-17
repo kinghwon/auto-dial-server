@@ -53,6 +53,16 @@ LISTING_GEOCODE_URL = (os.getenv("LISTING_GEOCODE_URL") or "https://nominatim.op
 # 지오코딩 응답을 기다리는 최대 시간(초) — 광고 문구 생성이 늦어지지 않게 3초 안에서 끝낸다.
 LISTING_GEOCODE_TIMEOUT_SEC = float(os.getenv("LISTING_GEOCODE_TIMEOUT_SEC", "3"))
 
+# ── 매물장 비밀번호 잠금(`app/listings_auth.py`) ─────────────────
+# 비밀번호 해시·세션 서명 키를 두는 파일(권한 600). 평문 비밀번호는 저장하지 않는다.
+LISTINGS_AUTH_PATH = Path(os.getenv("LISTINGS_AUTH_PATH") or (DATA_DIR / "listings_auth.json"))
+# 세션(쿠키·토큰) 유지 기간(일)
+LISTINGS_SESSION_DAYS = int(os.getenv("LISTINGS_SESSION_DAYS", "30"))
+# PBKDF2 반복 횟수(비밀번호를 만들 때만 쓴다 — 확인은 저장된 반복 수를 따른다)
+LISTINGS_AUTH_ITERATIONS = int(os.getenv("LISTINGS_AUTH_ITERATIONS", "260000"))
+# 처음 비밀번호의 해시(평문 아님). 비어 있으면 listings_auth.INITIAL_PASSWORD_HASH 를 쓴다.
+LISTINGS_INITIAL_PASSWORD_HASH = (os.getenv("LISTINGS_INITIAL_PASSWORD_HASH") or "").strip()
+
 # 안드로이드 앱 APK 배포 폴더. 앱별 하위 폴더(app_id)에 latest.json + APK 를 둔다.
 APK_DIR = Path(os.getenv("APK_DIR") or (DATA_DIR / "apks"))
 # 앱이 돌려주는 download_url 에 쓸 공개 주소. 비어 있으면 요청 주소를 그대로 쓴다.

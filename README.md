@@ -28,7 +28,7 @@ cd projects/auto-dial-server-repo
 테스트:
 
 ```bash
-.venv/bin/python -m pytest        # 450개 (2026-12-13 기준, 날짜 의존 test_end_date_created_and_returned 1건 제외)
+.venv/bin/python -m pytest        # 502개 (2026-12-17 기준, 날짜 의존 test_end_date_created_and_returned 1건 제외)
 ```
 
 ## 3. 예비 서버(Render) 이중화 구조
@@ -222,6 +222,32 @@ curl -s https://168.110.24.43.sslip.io/api/health
 | `GMAIL_OTP_INTERVAL_SEC` | `18` | 확인 주기(초) |
 | `GMAIL_OTP_ENABLED` | `1` | 감시 on/off |
 | `GMAIL_OTP_MAX_AGE_MIN` | `30` | 이보다 오래된 메일은 보내지 않고 UID 만 진행 |
+| `LISTINGS_AUTH_PATH` | `/data/listings_auth.json` | 매물장 비밀번호 해시·세션 서명 키 파일(권한 600). 평문 비밀번호는 저장하지 않는다 |
+| `LISTINGS_SESSION_DAYS` | `30` | 매물장 로그인 쿠키 유지 기간(일) |
+| `LISTINGS_AUTH_ITERATIONS` | `260000` | PBKDF2 반복 횟수(새 비밀번호를 만들 때) |
+| `LISTINGS_INITIAL_PASSWORD_HASH` | (내장 해시) | 처음 비밀번호 해시를 바꿔 끼울 때(평문 아님) |
+
+## 5-1. 매물장 비밀번호 잠금 (`app/listings_auth.py`, 2026-12-17)
+
+`/listings` 페이지와 `/api/listings*` API 만 비밀번호로 잠근다. 대시보드(`/`)·기기·스케줄·문자·CCTV·쿠폰·앱 배포 API 는
+예전 똑같이 열려 있다.
+
+- **저장**: `/data/listings_auth.json`(600) 에 PBKDF2-HMAC-SHA256 해시 + 세션 서명 키만 둔다. 파일이 없을 때만 처음 비밀번호의
+  **해시**(`listings_auth.INITIAL_PASSWORD_HASH` — 평문 아님)로 만든다.
+- **세션**: 로그인하면 `listings_session` 쿠키(HttpOnly · SameSite=Lax · HTTPS 면 Secure, 30일). 서버에 세션을 저장하지 않고
+  `v1.<만료>.<HMAC>` 토큰으로 검증하며, 비밀번호를 바꾸면 서명 키를 새로 만들어 **이전 쿠키·토큰·사진 주소가 모두 무효**가 된다.
+- **API 인증 3가지**: 세션 쿠키 / `X-Listings-Password: <비밀번호>` / `Authorization: Bearer <토큰>` (브라우저 확장프로그램은 헤더 사용).
+- **사진·문서 원본**: `<img>` 는 헤더를 못 보내므로 주소에 `?k=<서명>`을 붙여 내려준다(서명 키를 모르면 만들 수 없음).
+- **비밀번호 변경**: 로그인한 화면 상단 `🔑 비밀번호 변경` → 현재·새·확인 → 해시 교체(6자 이상).
+- **분실 초기화**: 로그인 화면 `비밀번호를 잊으셨나요? (텔레그램으로 초기화)` → 6자리 인증번호(5분 · 30초에 한 번 · 5회 제한)를
+  텔레그램으로 보내고, 코드 + 새 비밀번호로 재설정. 텔레그램이 없으면 SSH 안내(`/data/listings_auth.json` 삭제 후 서비스 재시작)를 보여 준다.
+
+```bash
+# 잠금 확인 (미인증 → 401)
+curl -s -o /dev/null -w '%{http_code}\n' https://168.110.24.43.sslip.io/api/listings
+# 헤더로 인증
+curl -s -o /dev/null -w '%{http_code}\n' https://168.110.24.43.sslip.io/api/listings -H "X-Listings-Password: <비밀번호>"
+```
 
 ## 6. Gmail 인증번호(OTP) → 텔레그램
 

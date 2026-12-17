@@ -69,6 +69,18 @@ HTML = """<!DOCTYPE html>
   a{color:var(--primary);text-decoration:none}
   button{font-family:inherit;font-size:13px;cursor:pointer}
   h1,h2,h3,h4{margin:0;font-weight:700}
+  .modal{position:fixed;inset:0;background:rgba(16,24,40,.45);display:grid;place-items:center;z-index:80;padding:16px}
+  .modal[hidden]{display:none}
+  .modal-box{background:#fff;border-radius:16px;box-shadow:0 24px 60px rgba(16,24,40,.3);width:min(430px,100%);overflow:hidden}
+  .modal-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:13px 16px;border-bottom:1px solid var(--line)}
+  .modal-head h3{font-size:15px}
+  .modal-body{padding:16px;display:flex;flex-direction:column;gap:10px}
+  .modal-body label.fld span{font-size:11.5px}
+  .modal-body input[type=password]{letter-spacing:.05em}
+  .modal-foot{display:flex;gap:6px;justify-content:flex-end;margin-top:2px}
+  .modal-msg{font-size:12px;color:var(--muted);min-height:16px;line-height:1.7;word-break:keep-all}
+  .modal-msg.bad{color:var(--danger);font-weight:700}
+  .modal-msg.ok{color:var(--ok);font-weight:700}
   .wrap{max-width:1320px;margin:0 auto;padding:0 20px 72px}
   .topbar{background:linear-gradient(135deg,#16233d,#243a63);color:#fff;padding:15px 0 13px;position:sticky;top:0;z-index:30;box-shadow:0 2px 12px rgba(12,22,42,.18)}
   .topbar .wrap{display:flex;align-items:center;justify-content:space-between;gap:16px;padding-bottom:0}
@@ -199,6 +211,8 @@ HTML = """<!DOCTYPE html>
     <div class="brand"><span class="logo">🏢</span><div>미래부동산 매물장<small>__OFFICE_NAME__ · __OFFICE_PHONE__</small></div></div>
     <div class="top-actions">
       <span class="conn" id="conn"><i></i><span id="connText">서버 확인 중</span></span>
+      <a href="#" id="btnPw">🔑 비밀번호 변경</a>
+      <a href="#" id="btnLogout">로그아웃</a>
       <a href="/">대시보드</a>
     </div>
   </div>
@@ -328,6 +342,25 @@ HTML = """<!DOCTYPE html>
 </main>
 <div class="toast" id="toast"></div>
 
+<div class="modal" id="pwModal" hidden>
+  <div class="modal-box">
+    <div class="modal-head">
+      <h3>🔑 비밀번호 변경</h3>
+      <button type="button" class="btn mini" id="pwClose">닫기</button>
+    </div>
+    <div class="modal-body">
+      <label class="fld"><span>현재 비밀번호</span><input type="password" id="pwCurrent" autocomplete="current-password"></label>
+      <label class="fld"><span>새 비밀번호 (6자 이상)</span><input type="password" id="pwNew" autocomplete="new-password"></label>
+      <label class="fld"><span>새 비밀번호 확인</span><input type="password" id="pwNew2" autocomplete="new-password"></label>
+      <div class="modal-msg" id="pwMsg">바꾸면 다른 기기·브라우저의 매물장 로그인은 모두 풀립니다(확장프로그램은 설정에서 새 비밀번호를 다시 넣어 주세요).</div>
+      <div class="modal-foot">
+        <button type="button" class="btn" id="pwCancel">취소</button>
+        <button type="button" class="btn primary" id="pwSave">비밀번호 변경</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <script>
 const MAX_DESC = __DESC_MAX__;
 const state = { listings: [], current: null, photos: [], draft: [], check: null, documents: {}, draftRecords: [] };
@@ -349,11 +382,54 @@ async function api(path, options) {
   const res = await fetch(path, Object.assign({headers: {'Content-Type': 'application/json'}}, options || {}));
   let body = null;
   try { body = await res.json(); } catch (e) { body = null; }
+  if (res.status === 401) {
+    // 세션이 끝났거나 비밀번호가 바뀌었으면 로그인 화면으로 돌려보낸다.
+    toast('로그인이 풀렸습니다. 비밀번호를 다시 넣어 주세요.', true);
+    setTimeout(() => { location.href = '/listings'; }, 800);
+    throw new Error('로그인이 필요합니다.');
+  }
   if (!res.ok) {
     const detail = body && body.detail ? (typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail)) : ('HTTP ' + res.status);
     throw new Error(detail);
   }
   return body || {};
+}
+
+/* ── 🔑 비밀번호 변경 · 로그아웃 ─────────────────── */
+function openPw() {
+  $('pwCurrent').value = '';
+  $('pwNew').value = '';
+  $('pwNew2').value = '';
+  $('pwMsg').className = 'modal-msg';
+  $('pwMsg').textContent = '바꾸면 다른 기기·브라우저의 매물장 로그인은 모두 풀립니다(확장프로그램은 설정에서 새 비밀번호를 다시 넣어 주세요).';
+  $('pwModal').hidden = false;
+  $('pwCurrent').focus();
+}
+function closePw() { $('pwModal').hidden = true; }
+
+async function savePw() {
+  const current = $('pwCurrent').value.trim();
+  const next = $('pwNew').value.trim();
+  const again = $('pwNew2').value.trim();
+  const msg = $('pwMsg');
+  msg.className = 'modal-msg bad';
+  if (!current) { msg.textContent = '현재 비밀번호를 입력하세요.'; return; }
+  if (next.length < 6) { msg.textContent = '새 비밀번호는 6자 이상이어야 합니다.'; return; }
+  if (next !== again) { msg.textContent = '새 비밀번호 확인이 서로 다릅니다.'; return; }
+  if (next === current) { msg.textContent = '새 비밀번호가 지금 비밀번호와 같습니다.'; return; }
+  $('pwSave').disabled = true;
+  try {
+    const res = await api('/api/listings/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({current_password: current, new_password: next})
+    });
+    closePw();
+    toast(res.message || '비밀번호를 바꿨습니다.');
+  } catch (e) {
+    msg.textContent = e.message;
+  } finally {
+    $('pwSave').disabled = false;
+  }
 }
 
 /* ── 목록 ─────────────────────────────────────────── */
@@ -910,6 +986,20 @@ $('photoInput').addEventListener('change', (event) => {
   if (trade !== '월세') $('monthly_rent').value = '';
 }));
 
+$('btnPw').addEventListener('click', (event) => { event.preventDefault(); openPw(); });
+$('pwClose').addEventListener('click', closePw);
+$('pwCancel').addEventListener('click', closePw);
+$('pwSave').addEventListener('click', savePw);
+$('pwModal').addEventListener('click', (event) => { if (event.target === $('pwModal')) closePw(); });
+['pwCurrent', 'pwNew', 'pwNew2'].forEach((id) => {
+  $(id).addEventListener('keydown', (event) => { if (event.key === 'Enter') savePw(); });
+});
+$('btnLogout').addEventListener('click', async (event) => {
+  event.preventDefault();
+  try { await fetch('/api/listings/auth/logout', {method: 'POST'}); } catch (error) { /* 무시 */ }
+  location.href = '/listings';
+});
+
 (async function init() {
   renderRecords({}, {});
   await loadList();
@@ -923,6 +1013,179 @@ $('photoInput').addEventListener('change', (event) => {
 </body>
 </html>
 """
+
+
+LOGIN_HTML = r"""<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#1b2a4a">
+<title>매물장 로그인 · 미래부동산</title>
+<style>
+  :root{
+    --line:#e4e9f2; --line-strong:#d3dbe8; --text:#182033; --muted:#6d7b91;
+    --primary:#2f6bed; --primary-dark:#1f52c4; --danger:#d93a3f; --ok:#0f9d58; --warn:#c77700;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{min-height:100vh;background:linear-gradient(160deg,#16233d,#243a63 58%,#2f6bed);display:grid;place-items:center;
+    padding:22px 16px;color:var(--text);font-size:14px;line-height:1.5;
+    font-family:"Pretendard","Apple SD Gothic Neo","Malgun Gothic","Noto Sans KR",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    -webkit-font-smoothing:antialiased;}
+  .card{width:min(400px,100%);background:#fff;border-radius:18px;box-shadow:0 24px 60px rgba(8,16,32,.38);overflow:hidden}
+  .head{padding:24px 22px 14px;text-align:center}
+  .logo{width:54px;height:54px;border-radius:16px;background:#eef4ff;display:grid;place-items:center;font-size:27px;margin:0 auto 11px}
+  h1{font-size:18px;margin:0;font-weight:800;letter-spacing:-.2px}
+  .sub{font-size:11.5px;color:var(--muted);margin-top:4px}
+  .body{padding:0 22px 20px;display:flex;flex-direction:column;gap:8px}
+  label span{display:block;font-size:11.5px;font-weight:700;color:var(--muted);margin-bottom:3px}
+  input{width:100%;font-family:inherit;font-size:15px;padding:11px 12px;border:1px solid var(--line-strong);border-radius:10px;outline:none;background:#fff;color:var(--text)}
+  input:focus{border-color:var(--primary);box-shadow:0 0 0 3px rgba(47,107,237,.14)}
+  .btn{font-family:inherit;font-size:13.5px;font-weight:800;padding:10px 12px;border-radius:10px;border:1px solid var(--line-strong);background:#fff;color:#3c4a60;cursor:pointer}
+  .btn:hover{border-color:#b9c5d8}
+  .btn.primary{background:var(--primary);border-color:var(--primary);color:#fff;width:100%;padding:12px;font-size:15px;border-radius:11px}
+  .btn.primary:hover{background:var(--primary-dark)}
+  .btn:disabled{opacity:.6;cursor:default}
+  .msg{font-size:12.5px;line-height:1.5;min-height:18px;color:var(--muted);word-break:break-word}
+  .msg.bad{color:var(--danger);font-weight:700}
+  .msg.ok{color:var(--ok);font-weight:700}
+  .link{background:none;border:none;color:var(--primary);font-size:12.5px;font-weight:700;padding:7px 0 2px;cursor:pointer;text-align:center;font-family:inherit}
+  .reset{display:none;flex-direction:column;gap:8px;border-top:1px dashed var(--line);margin-top:4px;padding-top:13px}
+  .reset.on{display:flex}
+  .hint{font-size:11.5px;color:var(--muted);line-height:1.6}
+  .ssh{display:none;background:#f6f8fd;border:1px solid #e5ebf8;border-radius:10px;padding:9px 10px;
+    font-size:11.5px;color:#3c4a60;white-space:pre-wrap;word-break:break-all;line-height:1.6}
+  .ssh.on{display:block}
+  .foot{padding:12px 22px 15px;text-align:center;font-size:11px;color:var(--muted);border-top:1px solid var(--line);background:#fbfcff}
+  .foot a{color:var(--muted)}
+  .foot a:hover{color:var(--primary)}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="head">
+    <div class="logo">🏢</div>
+    <h1>미래부동산 매물장</h1>
+    <div class="sub">__OFFICE_NAME__ · __OFFICE_PHONE__</div>
+  </div>
+  <div class="body">
+    <label><span>비밀번호</span></label>
+    <input type="password" id="pw" autocomplete="current-password" placeholder="매물장 비밀번호" autofocus>
+    <button class="btn primary" id="btnLogin">🔒 열기</button>
+    <div class="msg" id="msg"></div>
+    <button class="link" id="btnForgot">비밀번호를 잊으셨나요? (텔레그램으로 초기화)</button>
+    <div class="reset" id="reset">
+      <div class="hint">형원 님의 텔레그램으로 6자리 인증번호를 보냅니다(5분 유효).</div>
+      <button class="btn" id="btnSend">📨 인증번호 받기</button>
+      <div class="msg" id="resetMsg"></div>
+      <label><span>인증번호 (6자리)</span></label>
+      <input type="text" id="code" inputmode="numeric" maxlength="6" placeholder="123456" autocomplete="one-time-code">
+      <label><span>새 비밀번호 (6자 이상)</span></label>
+      <input type="password" id="newPw" autocomplete="new-password">
+      <label><span>새 비밀번호 확인</span></label>
+      <input type="password" id="newPw2" autocomplete="new-password">
+      <button class="btn primary" id="btnReset">비밀번호 재설정</button>
+      <div class="ssh" id="ssh"></div>
+    </div>
+  </div>
+  <div class="foot"><a href="/">자동 발신 대시보드</a> · <a href="/apps">앱 다운로드</a></div>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+function say(el, text, kind) {
+  el.className = 'msg' + (kind ? ' ' + kind : '');
+  el.textContent = text || '';
+}
+async function post(path, body) {
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body || {})
+  });
+  let data = null;
+  try { data = await res.json(); } catch (e) { data = null; }
+  if (!res.ok) {
+    const detail = data && data.detail ? (typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail)) : ('HTTP ' + res.status);
+    throw new Error(detail);
+  }
+  return data || {};
+}
+async function login() {
+  const password = $('pw').value.trim();
+  if (!password) { say($('msg'), '비밀번호를 입력하세요.', 'bad'); $('pw').focus(); return; }
+  $('btnLogin').disabled = true;
+  say($('msg'), '확인 중…');
+  try {
+    await post('/api/listings/auth/login', {password});
+    say($('msg'), '열었습니다.', 'ok');
+    location.replace('/listings');
+  } catch (e) {
+    say($('msg'), e.message, 'bad');
+    $('pw').select();
+  } finally {
+    $('btnLogin').disabled = false;
+  }
+}
+async function sendCode() {
+  $('btnSend').disabled = true;
+  say($('resetMsg'), '텔레그램으로 보내는 중…');
+  $('ssh').className = 'ssh';
+  try {
+    const data = await post('/api/listings/auth/reset/request');
+    if (data.ok) {
+      say($('resetMsg'), data.message || '인증번호를 보냈습니다.', 'ok');
+      $('code').focus();
+    } else {
+      say($('resetMsg'), '텔레그램이 설정되어 있지 않습니다. 아래 방법으로 초기화하세요.', 'bad');
+      $('ssh').textContent = data.message || '';
+      $('ssh').className = 'ssh on';
+    }
+  } catch (e) {
+    say($('resetMsg'), e.message, 'bad');
+  } finally {
+    $('btnSend').disabled = false;
+  }
+}
+async function resetPassword() {
+  const code = $('code').value.replace(/\D/g, '');
+  const next = $('newPw').value.trim();
+  const again = $('newPw2').value.trim();
+  if (code.length !== 6) { say($('resetMsg'), '인증번호 6자리를 입력하세요.', 'bad'); return; }
+  if (next.length < 6) { say($('resetMsg'), '새 비밀번호는 6자 이상이어야 합니다.', 'bad'); return; }
+  if (next !== again) { say($('resetMsg'), '새 비밀번호 확인이 서로 다릅니다.', 'bad'); return; }
+  $('btnReset').disabled = true;
+  try {
+    await post('/api/listings/auth/reset/confirm', {code, new_password: next});
+    say($('resetMsg'), '비밀번호를 새로 정했습니다. 매물장으로 들어갑니다…', 'ok');
+    location.replace('/listings');
+  } catch (e) {
+    say($('resetMsg'), e.message, 'bad');
+  } finally {
+    $('btnReset').disabled = false;
+  }
+}
+$('btnLogin').addEventListener('click', login);
+$('pw').addEventListener('keydown', (e) => { if (e.key === 'Enter') login(); });
+$('btnForgot').addEventListener('click', () => {
+  $('reset').classList.toggle('on');
+  if ($('reset').classList.contains('on')) $('btnSend').focus();
+});
+$('btnSend').addEventListener('click', sendCode);
+$('btnReset').addEventListener('click', resetPassword);
+$('code').addEventListener('input', () => { $('code').value = $('code').value.replace(/\D/g, '').slice(0, 6); });
+</script>
+</body>
+</html>
+"""
+
+
+def login_response() -> HTMLResponse:
+    """비밀번호 로그인 화면(잠금 상태에서 `/listings` 로 들어오면 이 화면)."""
+    page = LOGIN_HTML
+    page = page.replace("__OFFICE_NAME__", OFFICE["name"])
+    page = page.replace("__OFFICE_PHONE__", OFFICE["phone"])
+    return HTMLResponse(page, headers={"Cache-Control": "no-store"})
 
 
 def response() -> HTMLResponse:
