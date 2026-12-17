@@ -873,3 +873,14 @@ def test_login_page_javascript_is_valid(anon_client: TestClient):
         esprima.parseScript(script)
     assert "auth/reset/request" in html
     assert "auth/reset/confirm" in html
+
+def test_change_password_keeps_current_session(anon_client: TestClient):
+    """비밀번호를 바꾼 브라우저는 새 쿠키를 받아 그대로 이어서 쓸 수 있어야 한다."""
+    anon_client.post("/api/listings/auth/login", json={"password": TEST_PASSWORD})
+    changed = anon_client.post(
+        "/api/listings/auth/change-password",
+        json={"current_password": TEST_PASSWORD, "new_password": TEST_PASSWORD_NEW},
+    )
+    assert changed.status_code == 200
+    assert anon_client.get("/api/listings").status_code == 200
+    assert anon_client.get("/api/listings/auth/status").json()["authenticated"] is True

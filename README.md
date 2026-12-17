@@ -28,7 +28,7 @@ cd projects/auto-dial-server-repo
 테스트:
 
 ```bash
-.venv/bin/python -m pytest        # 502개 (2026-12-17 기준, 날짜 의존 test_end_date_created_and_returned 1건 제외)
+.venv/bin/python -m pytest        # 503개 (2026-12-17 기준, 날짜 의존 test_end_date_created_and_returned 1건 제외)
 ```
 
 ## 3. 예비 서버(Render) 이중화 구조
