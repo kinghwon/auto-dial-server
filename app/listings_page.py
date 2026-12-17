@@ -589,7 +589,7 @@ function showCheck(result) {
   const badge = result.errors ? '<span class="badge b-danger">필수 ' + result.errors + '건 누락</span>'
     : (result.warnings ? '<span class="badge b-warn">확인 ' + result.warnings + '건</span>' : '<span class="badge b-ok">이상 없음</span>');
   head.innerHTML = badge + '<span class="muted" style="font-weight:500">' + esc(result.summary || '') + '</span>';
-  const items = result.items.slice().sort((a, b) => (STATUS_ORDER[a.status] ?? 9) - (STATUS_ORDER[b.status] ?? 9));
+  const items = result.items.slice().sort((a, b) => (STATUS_ORDER[a.status] || 9) - (STATUS_ORDER[b.status] || 9));
   $('checkList').innerHTML = items.map((item) =>
     '<div class="check-row ' + item.status + '"><span class="dot"></span><div><b>' + esc(item.label) + '</b> · ' + esc(item.message) + '</div></div>'
   ).join('');
@@ -682,7 +682,7 @@ async function checkDraft() {
 
 async function deleteListing() {
   if (!state.current) return;
-  if (!confirm('매물 #' + state.current.id + ' ‘' + (state.current.title || '') + '’ 을(를) 삭제할까요?\n사진도 함께 지워집니다.')) return;
+  if (!confirm('매물 #' + state.current.id + ' ‘' + (state.current.title || '') + '’ 을(를) 삭제할까요?\\n사진도 함께 지워집니다.')) return;
   try {
     await api('/api/listings/' + state.current.id, {method: 'DELETE'});
     toast('삭제했습니다.');

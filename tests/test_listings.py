@@ -234,6 +234,18 @@ def test_meta_and_page(client: TestClient):
     assert "__OFFICE_NAME__" not in page.text
 
 
+def test_page_javascript_is_valid(client: TestClient):
+    """페이지 스크립트가 문법 오류로 통째로 죽지 않는지 확인한다(실제로 겪은 문제)."""
+    import re
+
+    esprima = pytest.importorskip("esprima")
+    html = client.get("/listings").text
+    scripts = re.findall(r"<script>(.*?)</script>", html, re.S)
+    assert scripts
+    for script in scripts:
+        esprima.parseScript(script)
+
+
 def test_cors_for_extension_origin(client: TestClient):
     response = client.get("/api/listings", headers={"Origin": "chrome-extension://abcdefgh"})
     assert response.headers.get("access-control-allow-origin") == "*"
