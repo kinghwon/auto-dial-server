@@ -1495,6 +1495,24 @@ def test_generate_ad_reflects_new_fields(client: TestClient):
     assert len(text) <= 1000
 
 
+def test_listings_page_table_layout_guards(client: TestClient):
+    """매물 목록 표가 카드 폭에 눌려 1글자 폭으로 찌그러지지 않게 하는 장치들.
+
+    (실제로 겪은 문제: 제목 칸이 1글자 폭으로 좁아져 한 행이 386px 로 늘어났다.)
+    """
+    client.post("/api/listings/auth/login", json={"password": TEST_PASSWORD})
+    html = client.get("/listings").text
+    # 표에 최소폭을 두고, 제목 2줄·주소 1줄 자르기
+    assert "#tbl{min-width:560px" in html
+    assert "-webkit-line-clamp:2" in html
+    assert "-webkit-line-clamp:1" in html
+    # 가격·면적은 ' / ' 로 나눠 두 줄로 그린다
+    assert "function twoLine" in html
+    assert 'class="num c-price"' in html and 'class="num c-area"' in html
+    # 표 최소폭이 옆 폼 카드를 밀어내지 않게
+    assert ".grid2 > .card{min-width:0}" in html
+
+
 def test_listings_page_has_hangbang_form_fields(client: TestClient):
     page = client.get("/listings").text
     for needle in (

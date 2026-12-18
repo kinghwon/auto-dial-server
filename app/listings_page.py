@@ -145,6 +145,18 @@ HTML = """<!DOCTYPE html>
   tbody tr:hover{background:#f8faff}
   tbody tr.sel{background:#eef4ff}
   td.num{font-variant-numeric:tabular-nums;white-space:nowrap}
+  /* 매물 목록 표 — 카드 폭이 좁아도 열이 1글자 폭으로 찌그러져 행이 길쭉해지지 않게 한다.
+     제목은 2줄·주소는 1줄로 자르고, 가격·면적은 두 줄로 나눠 열 폭을 줄인다. */
+  #tbl{min-width:560px;table-layout:auto}
+  #tbl th,#tbl td{padding:9px 8px}
+  #tbl td.c-title b{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:keep-all;line-height:1.35}
+  #tbl td.c-title .hint{display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical;overflow:hidden;word-break:keep-all;line-height:1.5;margin-top:2px}
+  #tbl td.c-price,#tbl td.c-area{font-size:12.5px;line-height:1.45}
+  #tbl td.c-price span,#tbl td.c-area span{display:block;white-space:nowrap}
+  #tbl td.c-price span:first-child{font-weight:700}
+  #tbl td.c-price span+span,#tbl td.c-area span+span{color:var(--muted)}
+  /* 목록 카드가 표의 최소폭 때문에 옆 폼 카드를 밀어내지 않게 한다(넘치면 표 안에서 스크롤). */
+  .grid2 > .card{min-width:0}
   .muted{color:var(--muted)}
   .empty{padding:32px 12px;text-align:center;color:var(--muted);font-size:13px}
   .badge{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:11.5px;font-weight:700;white-space:nowrap}
@@ -503,6 +515,12 @@ function priceOf(item) {
   return '-';
 }
 
+// "2,600만원 / 월세 43만원" 처럼 ' / ' 로 나뉜 값을 두 줄로 보여 준다(열 폭이 좁아도 안 찌그러지게).
+function twoLine(text) {
+  if (!text) return '-';
+  return String(text).split(' / ').map(function (part) { return '<span>' + esc(part) + '</span>'; }).join('');
+}
+
 function badgeFor(item) {
   if (!item.check_errors && !item.check_warnings) return '<span class="badge b-ok">확인</span>';
   if (item.check_errors) return '<span class="badge b-danger">필수 ' + item.check_errors + '</span>';
@@ -520,10 +538,11 @@ function renderList() {
     const sel = state.current && state.current.id === item.id ? ' class="sel"' : '';
     const sub = [item.listing_type, item.full_address || item.address].filter(Boolean).join(' · ');
     return '<tr data-id="' + item.id + '"' + sel + '>' +
-      '<td><b>' + esc(item.title || '(제목 없음)') + '</b><div class="hint">' + esc(sub) + '</div></td>' +
+      '<td class="c-title" title="' + esc(item.title || '(제목 없음)') + (sub ? ' · ' + esc(sub) : '') + '">' +
+        '<b>' + esc(item.title || '(제목 없음)') + '</b><div class="hint">' + esc(sub) + '</div></td>' +
       '<td class="num">' + esc(item.trade_type) + '</td>' +
-      '<td class="num">' + esc(priceOf(item)) + '</td>' +
-      '<td class="num">' + esc(item.area_text || '-') + '</td>' +
+      '<td class="num c-price">' + twoLine(priceOf(item)) + '</td>' +
+      '<td class="num c-area">' + twoLine(item.area_text || '-') + '</td>' +
       '<td class="num">' + esc(item.floor ? item.floor + (item.total_floors ? '/' + item.total_floors : '') + '층' : '-') + '</td>' +
       '<td class="num">' + (item.photo_count ? item.photo_count + '장' : '-') + '</td>' +
       '<td>' + badgeFor(item) + '</td></tr>';
