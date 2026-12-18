@@ -659,6 +659,8 @@ def lookup_address(
 
     base = building_item or recap_item or {}
     main_use = _pick(base, ("mainPurpsCdNm", "mainPurpsCd", "etcPurps"))
+    # 건축물용도 칸에는 이름(mainPurpsCdNm)만 넣는다(코드가 들어올 때는 건너뛴다).
+    building_use = _pick(base, ("mainPurpsCdNm", "etcPurps"))
     approval = _date_text(_pick(base, ("useAprDay", "pmsDay", "stcnsDay")))
     floors = _floor_text(base)
     parking = _parking_text(base)
@@ -741,6 +743,8 @@ def lookup_address(
         fields["elevator"] = elevator
     if illegal:
         fields["is_illegal_building"] = illegal
+    if building_use:
+        fields["building_use"] = building_use
 
     summary_parts = [f"주용도 {main_use}" if main_use else ""]
     if floors:
@@ -763,6 +767,7 @@ def lookup_address(
         "codes": {key: codes[key] for key in ("sigunguCd", "bjdongCd", "platGbCd", "bun", "ji")},
         "building": {
             "main_use": main_use,
+            "building_use": building_use,
             "floors": floors,
             "approval_date": approval,
             "exclusive_area": exclusive_area,

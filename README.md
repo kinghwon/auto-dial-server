@@ -274,6 +274,21 @@ printf '%s\n' '<공공데이터포털 인증키>' > /data/data_go_kr_key && chmo
 sudo systemctl restart auto-dial-server
 ```
 
+## 5-3. 한방 매물등록 화면 기준 개편 (`app/listings.py`, 2026-12-18)
+
+한방 매물등록·수정 화면(스크린샷)의 항목·순서에 맞춰 매물장 등록 화면과 DB 칸을 넓혔다.
+기존 DB 에는 `ensure_schema()` 가 `ALTER TABLE listings ADD COLUMN` 으로 빠진 칸만 더한다(기존 데이터 무손실).
+
+- 매물종류 `LISTING_TYPES` 에 `다세대` · `다가구` · `단독주택` 추가
+- 더한 항목: `internal_no`(내매물번호) · `rental_type`(전체/부분 임대) · `move_in_immediate`(즉시입주) ·
+  `building_name`(건물명) · `building_location`(건물위치) · `loan_amount`(융자금, 만원) · `loan_ratio`(융자금비율) ·
+  `heating_method`(개별/중앙/지역난방) · `heating_fuel`(도시가스/LPG/전기/기름) · `household_parking`(가구당 주차) ·
+  `duplex`(단층/복층) · `building_use`(건축물용도) · `feature_summary`(매물특징 40자 이내) ·
+  `show_on_map`(지도에 표시) · `floor_as_tier`(층 저·중·고 표시). `memo` 는 1,500자 이내.
+- 주소 조회(`lookup-address`)가 건축HUB `mainPurpsCdNm`(주용도)을 `fields.building_use` 로도 돌려준다.
+- 홍보 문구(`listing_ad.py`)에 건물명·융자금·난방·가구당 주차·복층·건축물용도·매물특징이 반영된다.
+- `/api/listings/meta` 에 새 선택 목록과 글자 상한(`feature_summary_max` 40, `memo_max` 1500)이 함께 온다.
+
 ## 6. Gmail 인증번호(OTP) → 텔레그램
 
 `app/gmail_otp.py` 가 Gmail IMAP 을 15~20초(기본 18초) 간격으로 확인해, 인증번호 메일이 오면

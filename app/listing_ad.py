@@ -280,6 +280,9 @@ def _spec_line(data: dict) -> str:
     trade = (data.get("trade_type") or "월세").strip() or "월세"
     kind = (data.get("listing_type") or "").strip()
     bits: list[str] = []
+    building_name = str(data.get("building_name") or "").strip()
+    if building_name:
+        bits.append(f"건물 {building_name}")
     if kind:
         bits.append(kind)
     bits.append(_price_line(data))
@@ -302,16 +305,53 @@ def _spec_line(data: dict) -> str:
     if data.get("bathrooms") is not None:
         bits.append(f"욕실 {data['bathrooms']}개")
     bits.append(_mgmt_line(data))
+    loan = _loan_line(data)
+    if loan:
+        bits.append(loan)
+    rental_type = str(data.get("rental_type") or "").strip()
+    if rental_type and rental_type != "전체 임대":
+        bits.append(f"임대구분 {rental_type}")
+    heating_method = str(data.get("heating_method") or "").strip()
+    heating_fuel = str(data.get("heating_fuel") or "").strip()
+    if heating_method or heating_fuel:
+        fuel = f"({heating_fuel})" if heating_fuel else ""
+        bits.append(f"난방 {heating_method or '있음'}{fuel}")
+    if data.get("household_parking") is not None:
+        count = float(data["household_parking"])
+        bits.append(f"가구당 주차 {count:g}대")
+    duplex = str(data.get("duplex") or "").strip()
+    if duplex and duplex != "단층":
+        bits.append(duplex)
+    building_use = str(data.get("building_use") or "").strip()
+    if building_use:
+        bits.append(f"건축물용도 {building_use}")
     options = [str(item) for item in (data.get("options") or []) if str(item).strip()]
     if options:
         bits.append("옵션 " + ", ".join(options))
-    move_in = str(data.get("move_in_date") or "").strip()
-    if move_in:
-        bits.append(f"입주 {move_in}")
+    if data.get("move_in_immediate"):
+        bits.append("즉시입주")
+    else:
+        move_in = str(data.get("move_in_date") or "").strip()
+        if move_in:
+            bits.append(f"입주 {move_in}")
     parking = str(data.get("parking") or "").strip()
     if parking:
         bits.append(f"주차 {parking}")
     return " · ".join(bits)
+
+
+def _loan_line(data: dict) -> str:
+    """융자금·융자금비율 표기(값이 있을 때만)."""
+    amount = data.get("loan_amount")
+    ratio = str(data.get("loan_ratio") or "").strip()
+    if ratio == "융자금 없음" and (amount is None or float(amount) == 0):
+        return "융자금 없음"
+    parts: list[str] = []
+    if amount is not None:
+        parts.append(f"융자금 {_won(amount)}")
+    if ratio:
+        parts.append(f"비율 {ratio}" if amount is not None else ratio)
+    return " · ".join(parts)
 
 
 def _audience_line(data: dict, station: Optional[dict], university: Optional[dict], target: str) -> str:
@@ -386,6 +426,7 @@ def generate_ad(data: dict, target: str = "대학생·직장인") -> dict:
         ("title", f"[제목] {_title_line(data, station)}"),
         ("location", f"[교통·입지] {_location_line(data, geo['source'], landmarks, gu, dong)}"),
         ("spec", f"[매물 정보] {_spec_line(data)}"),
+        ("feature", f"[매물특징] {str(data.get('feature_summary') or '').strip()}"),
         ("audience", f"[추천 대상] {_audience_line(data, station, university, target)}"),
         ("note", f"[안내] {_note_line(data)}"),
         ("office", f"[문의] {_office_line()}"),

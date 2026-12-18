@@ -1139,7 +1139,7 @@ def test_listings_page_splits_dong_and_ho_inputs(client: TestClient):
     assert page.status_code == 200
     assert 'id="dong_name"' in page.text
     assert 'id="ho_name"' in page.text
-    assert 'placeholder="없으면 비움 (예: 103)"' in page.text
+    assert 'placeholder="없으면 비움"' in page.text
     assert 'placeholder="예: 301"' in page.text
     assert 'id="dong_ho"' not in page.text
     # 저장·조회 때는 두 칸을 하나로 합쳐 보낸다(DB dong_ho 컬럼·확장프로그램 호환).
@@ -1297,3 +1297,219 @@ def test_lookup_handles_openapi_service_response_error(client: TestClient, monke
     response = client.post("/api/listings/lookup-address", json={"address": "서울 성동구 사근동 49"})
     assert response.status_code == 502
     assert "등록돼 있지 않습니다" in response.json()["detail"]
+
+
+# --------------------------------------------------------------------------
+# 한방 매물등록 화면 기준 개편
+# --------------------------------------------------------------------------
+def test_meta_has_hangbang_lists_and_types(client: TestClient):
+    meta = client.get("/api/listings/meta").json()
+    for kind in ("다가구", "단독주택", "다세대"):
+        assert kind in meta["listing_types"]
+        assert kind in client.get("/listings").text
+    assert meta["rental_types"] == ["전체 임대", "부분 임대"]
+    assert "개별난방" in meta["heating_methods"]
+    assert "도시가스" in meta["heating_fuels"]
+    assert meta["duplex_options"] == ["단층", "복층"]
+    assert "단독주택" in meta["building_uses"]
+    assert meta["feature_summary_max"] == 40
+    assert meta["memo_max"] == 1500
+
+
+def test_hangbang_fields_create_get_update(client: TestClient):
+    listing = make_listing(
+        client,
+        listing_type="다가구",
+        internal_no="4",
+        rental_type="부분 임대",
+        move_in_immediate=True,
+        building_name="한양빌라",
+        building_location="사근동 183-6",
+        loan_amount=3000,
+        loan_ratio="30% 미만",
+        heating_method="개별난방",
+        heating_fuel="도시가스",
+        household_parking=0.5,
+        duplex="복층",
+        building_use="단독주택",
+        feature_summary="한양대역 3분 역세권, 깨끗한 투룸",
+        show_on_map=True,
+        floor_as_tier=True,
+    )
+    assert listing["internal_no"] == "4"
+    assert listing["listing_type"] == "다가구"
+    assert listing["rental_type"] == "부분 임대"
+    assert listing["move_in_immediate"] is True
+    assert listing["building_name"] == "한양빌라"
+    assert listing["building_location"] == "사근동 183-6"
+    assert listing["loan_amount"] == 3000
+    assert listing["loan_ratio"] == "30% 미만"
+    assert listing["heating_method"] == "개별난방"
+    assert listing["heating_fuel"] == "도시가스"
+    assert listing["household_parking"] == 0.5
+    assert listing["duplex"] == "복층"
+    assert listing["building_use"] == "단독주택"
+    assert listing["feature_summary"] == "한양대역 3분 역세권, 깨끗한 투룸"
+    assert listing["show_on_map"] is True
+    assert listing["floor_as_tier"] is True
+
+    # 일부만 고쳐도 나머지 한방 항목은 그대로 남는다.
+    updated = client.put(f"/api/listings/{listing['id']}", json={"loan_ratio": "융자금 없음"}).json()["listing"]
+    assert updated["loan_ratio"] == "융자금 없음"
+    assert updated["building_name"] == "한양빌라"
+    assert updated["heating_method"] == "개별난방"
+    assert updated["feature_summary"].startswith("한양대역")
+
+    fetched = client.get(f"/api/listings/{listing['id']}").json()["listing"]
+    assert fetched["internal_no"] == "4"
+    assert fetched["duplex"] == "복층"
+    assert fetched["show_on_map"] is True
+    assert fetched["floor_as_tier"] is True
+
+
+def test_hangbang_field_limits(client: TestClient):
+    over_feature = client.post("/api/listings", json={"feature_summary": "가" * 41})
+    assert over_feature.status_code == 422
+    assert "40자" in over_feature.json()["detail"]
+    ok_feature = client.post("/api/listings", json={"feature_summary": "가" * 40})
+    assert ok_feature.status_code == 200
+    assert ok_feature.json()["listing"]["feature_summary"] == "가" * 40
+
+    over_memo = client.post("/api/listings", json={"memo": "나" * 1501})
+    assert over_memo.status_code == 422
+    assert "1,500자" in over_memo.json()["detail"]
+    ok_memo = client.post("/api/listings", json={"memo": "나" * 1500})
+    assert ok_memo.status_code == 200
+
+    negative = client.post("/api/listings", json={"loan_amount": -1})
+    assert negative.status_code == 422
+    negative_parking = client.post("/api/listings", json={"household_parking": -0.5})
+    assert negative_parking.status_code == 422
+
+
+def test_move_in_immediate_satisfies_ad_check(client: TestClient):
+    listing = make_listing(
+        client,
+        move_in_date="",
+        move_in_immediate=True,
+        description="미래공인중개사사무소 제11200-2026-00094호 010-8899-2164",
+    )
+    check = client.get(f"/api/listings/{listing['id']}/ad-check").json()
+    assert check["errors"] == 0, check
+    item = next(entry for entry in check["items"] if entry["key"] == "move_in_date")
+    assert item["status"] == "ok" and item["message"] == "즉시입주"
+
+
+def test_old_listings_table_migrates_without_loss(tmp_path, monkeypatch):
+    """예전 스키마(한방 항목 칸 없음) DB 에 칸만 안전하게 더하고 기존 매물은 그대로 둔다."""
+    from app import listings as listings_mod
+
+    old_db = tmp_path / "old.db"
+    conn = sqlite3.connect(old_db)
+    conn.executescript(
+        """
+        CREATE TABLE listings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL DEFAULT '',
+            listing_type TEXT NOT NULL DEFAULT '',
+            trade_type TEXT NOT NULL DEFAULT '월세',
+            address TEXT NOT NULL DEFAULT '',
+            dong_ho TEXT NOT NULL DEFAULT '',
+            floor TEXT NOT NULL DEFAULT '',
+            total_floors TEXT NOT NULL DEFAULT '',
+            exclusive_area REAL, supply_area REAL, deposit INTEGER, monthly_rent INTEGER,
+            mgmt_fee INTEGER, mgmt_is_fixed INTEGER NOT NULL DEFAULT 1, mgmt_items TEXT NOT NULL DEFAULT '[]',
+            rooms INTEGER, bathrooms INTEGER, direction TEXT NOT NULL DEFAULT '',
+            direction_basis TEXT NOT NULL DEFAULT '', approval_date TEXT NOT NULL DEFAULT '',
+            parking TEXT NOT NULL DEFAULT '', elevator TEXT NOT NULL DEFAULT '',
+            move_in_date TEXT NOT NULL DEFAULT '', is_illegal_building TEXT NOT NULL DEFAULT '',
+            options TEXT NOT NULL DEFAULT '[]', description TEXT NOT NULL DEFAULT '',
+            memo TEXT NOT NULL DEFAULT '', public_records TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        INSERT INTO listings(title, address, deposit, created_at, updated_at)
+        VALUES ('기존 매물', '서울 성동구 사근동 49', 1000, '2026-12-01T00:00:00', '2026-12-01T00:00:00');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # 새 경로라 스키마 준비 캐시가 비어 있는 상태를 만든다.
+    listings_mod._ready_paths.discard(str(old_db))
+    monkeypatch.setattr(config, "DB_PATH", old_db)
+    fresh = db.connect()
+    try:
+        listings_mod.ensure_schema(fresh)
+        columns = {row[1] for row in fresh.execute("PRAGMA table_info(listings)").fetchall()}
+        assert {"feature_summary", "internal_no", "rental_type", "move_in_immediate", "building_name", "building_location",
+                "loan_ratio", "heating_method", "heating_fuel", "duplex", "building_use", "show_on_map", "floor_as_tier",
+                "loan_amount", "household_parking"} <= columns
+        row = fresh.execute("SELECT * FROM listings WHERE id = 1").fetchone()
+        data = listings_mod.listing_dict(row, [])
+        assert data["title"] == "기존 매물"
+        assert data["deposit"] == 1000
+        assert data["feature_summary"] == ""
+        assert data["move_in_immediate"] is False
+        assert data["show_on_map"] is False
+    finally:
+        fresh.close()
+
+
+def test_lookup_fills_building_use_from_main_purpose(client: TestClient, monkeypatch):
+    _fake_buildhub(monkeypatch, title=[TITLE_ITEM], area=AREA_ITEMS, jijigu=JIJIGU_ITEMS)
+    body = client.post(
+        "/api/listings/lookup-address",
+        json={"address": "서울 성동구 사근동 49", "dong_ho": "103동 701호"},
+    ).json()
+    assert body["ok"] is True
+    assert body["fields"]["building_use"] == "제2종근린생활시설"
+    assert body["building"]["building_use"] == "제2종근린생활시설"
+
+
+def test_generate_ad_reflects_new_fields(client: TestClient):
+    listing = make_listing(
+        client,
+        building_name="한양빌라",
+        loan_amount=3000,
+        loan_ratio="30% 미만",
+        heating_method="개별난방",
+        heating_fuel="도시가스",
+        household_parking=0.5,
+        duplex="복층",
+        building_use="단독주택",
+        feature_summary="한양대역 3분 역세권, 깨끗한 투룸",
+        move_in_immediate=True,
+    )
+    body = client.post(
+        "/api/listings/generate-ad", json={"address": listing["address"], "listing_id": listing["id"]}
+    ).json()
+    text = body["text"]
+    assert "[매물특징] 한양대역 3분 역세권, 깨끗한 투룸" in text
+    assert "건물 한양빌라" in text
+    assert "융자금 3,000만원" in text
+    assert "개별난방(도시가스)" in text
+    assert "가구당 주차 0.5대" in text
+    assert "복층" in text
+    assert "건축물용도 단독주택" in text
+    assert "즉시입주" in text
+    assert len(text) <= 1000
+
+
+def test_listings_page_has_hangbang_form_fields(client: TestClient):
+    page = client.get("/listings").text
+    for needle in (
+        'id="internal_no"', 'id="rental_type"', 'id="move_in_immediate"', 'id="building_name"',
+        'id="building_location"', 'id="loan_amount"', 'id="loan_ratio"', 'id="heating_method"',
+        'id="heating_fuel"', 'id="household_parking"', 'id="duplex"', 'id="building_use"',
+        'id="feature_summary"', 'id="show_on_map"', 'id="floor_as_tier"', 'id="featCount"',
+        'id="memoCount"', 'maxlength="40"', 'maxlength="1500"', 'list="loanRatioList"',
+        'list="buildingUseList"', 'datalist id="buildingUseList"',
+    ):
+        assert needle in page, needle
+    assert "매물특징" in page and "공개 옵션" in page
+    # 한방 화면 흐름 순서: 기본·상태 → 주소 → 기본정보 → 금액 → 면적 → 기타 → 특징·설명·메모 → 공개 옵션
+    order = ["기본 · 상태", "소재지 주소", "기본정보", "금액정보", "면적정보", "기타정보",
+             "매물특징 · 설명 · 메모", "공개 옵션"]
+    positions = [page.index(label) for label in order]
+    assert positions == sorted(positions)
+    assert page.index("공적장부 4종", positions[-1]) > positions[-1]

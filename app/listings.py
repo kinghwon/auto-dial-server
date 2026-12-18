@@ -62,6 +62,9 @@ LISTING_TYPES = [
     "쓰리룸",
     "오피스텔",
     "빌라",
+    "다세대",
+    "다가구",
+    "단독주택",
     "아파트",
     "상가",
     "사무실",
@@ -70,6 +73,23 @@ LISTING_TYPES = [
     "기타",
 ]
 TRADE_TYPES = ["월세", "전세", "매매"]
+# 한방 매물등록 화면 기준 항목(임대구분·융자금비율·난방·복층·건축물용도)
+RENTAL_TYPES = ["전체 임대", "부분 임대"]
+LOAN_RATIOS = ["융자금 없음", "30% 미만", "30% 이상"]
+HEATING_METHODS = ["개별난방", "중앙난방", "지역난방"]
+HEATING_FUELS = ["도시가스", "LPG", "전기", "기름"]
+DUPLEX_OPTIONS = ["단층", "복층"]
+BUILDING_USES = [
+    "단독주택",
+    "공동주택",
+    "제1종근린생활시설",
+    "제2종근린생활시설",
+    "업무시설",
+    "상업시설",
+    "공업시설",
+    "교육연구시설",
+    "기타",
+]
 DIRECTION_BASES = ["거실", "주실", "주된출입구"]
 DIRECTIONS = ["동향", "서향", "남향", "북향", "남동향", "남서향", "북동향", "북서향"]
 COMMON_OPTIONS = [
@@ -93,6 +113,8 @@ COMMON_OPTIONS = [
 ILLEGAL_BUILDING_LABELS = {"": "미확인", "no": "위반건축물 아님", "yes": "위반건축물"}
 
 DESCRIPTION_MAX = 1000
+FEATURE_SUMMARY_MAX = 40
+MEMO_MAX = 1500
 MAX_LISTINGS = 5000
 
 SCHEMA = """
@@ -122,8 +144,24 @@ CREATE TABLE IF NOT EXISTS listings (
     move_in_date        TEXT NOT NULL DEFAULT '',
     is_illegal_building TEXT NOT NULL DEFAULT '',
     options             TEXT NOT NULL DEFAULT '[]',
+    feature_summary     TEXT NOT NULL DEFAULT '',
     description         TEXT NOT NULL DEFAULT '',
     memo                TEXT NOT NULL DEFAULT '',
+    -- 한방 매물등록 화면 기준으로 더한 항목
+    internal_no         TEXT NOT NULL DEFAULT '',
+    rental_type         TEXT NOT NULL DEFAULT '',
+    move_in_immediate   INTEGER NOT NULL DEFAULT 0,
+    building_name       TEXT NOT NULL DEFAULT '',
+    building_location   TEXT NOT NULL DEFAULT '',
+    loan_amount         INTEGER,
+    loan_ratio          TEXT NOT NULL DEFAULT '',
+    heating_method      TEXT NOT NULL DEFAULT '',
+    heating_fuel        TEXT NOT NULL DEFAULT '',
+    household_parking   REAL,
+    duplex              TEXT NOT NULL DEFAULT '',
+    building_use        TEXT NOT NULL DEFAULT '',
+    show_on_map         INTEGER NOT NULL DEFAULT 0,
+    floor_as_tier       INTEGER NOT NULL DEFAULT 0,
     -- 공적장부 4종 요약(건축물대장·등기부등본·토지대장·토지이용계획) JSON
     public_records      TEXT NOT NULL DEFAULT '{}',
     created_at          TEXT NOT NULL,
@@ -132,6 +170,26 @@ CREATE TABLE IF NOT EXISTS listings (
 CREATE INDEX IF NOT EXISTS idx_listings_updated ON listings(updated_at);
 CREATE INDEX IF NOT EXISTS idx_listings_type ON listings(trade_type, listing_type);
 """
+
+# 예전 DB(공적장부·한방 항목 칸이 없음)에도 손실 없이 칸만 더한다.
+_EXTRA_COLUMNS: dict[str, str] = {
+    "public_records": "TEXT NOT NULL DEFAULT '{}'",
+    "feature_summary": "TEXT NOT NULL DEFAULT ''",
+    "internal_no": "TEXT NOT NULL DEFAULT ''",
+    "rental_type": "TEXT NOT NULL DEFAULT ''",
+    "move_in_immediate": "INTEGER NOT NULL DEFAULT 0",
+    "building_name": "TEXT NOT NULL DEFAULT ''",
+    "building_location": "TEXT NOT NULL DEFAULT ''",
+    "loan_amount": "INTEGER",
+    "loan_ratio": "TEXT NOT NULL DEFAULT ''",
+    "heating_method": "TEXT NOT NULL DEFAULT ''",
+    "heating_fuel": "TEXT NOT NULL DEFAULT ''",
+    "household_parking": "REAL",
+    "duplex": "TEXT NOT NULL DEFAULT ''",
+    "building_use": "TEXT NOT NULL DEFAULT ''",
+    "show_on_map": "INTEGER NOT NULL DEFAULT 0",
+    "floor_as_tier": "INTEGER NOT NULL DEFAULT 0",
+}
 
 # 스키마를 이미 만든 DB 파일(경로) — 요청마다 CREATE TABLE 을 다시 돌리지 않는다.
 _ready_paths: set[str] = set()
@@ -159,7 +217,7 @@ def init_schema() -> None:
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
-    """`listings` 테이블이 없으면 만든다(있으면 아무것도 하지 않는다)."""
+    """`listings` 테이블이 없으면 만들고, 예전 DB에는 빠진 칸만 안전하게 더한다."""
     path = _db_file(conn)
     if path and path in _ready_paths:
         return
@@ -167,12 +225,14 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         if path and path in _ready_paths:
             return
         conn.executescript(SCHEMA)
-        # 예전 DB(공적장부 칸이 없음)에도 손실 없이 칸만 더한다.
+        # 예전 DB(공적장부·한방 항목 칸이 없음)에도 손실 없이 칸만 더한다.
         columns = {row[1] for row in conn.execute("PRAGMA table_info(listings)").fetchall()}
-        if "public_records" not in columns:
-            conn.execute("ALTER TABLE listings ADD COLUMN public_records TEXT NOT NULL DEFAULT '{}'")
-            logger.info("listings.public_records 칸을 추가했습니다.")
+        for column, definition in _EXTRA_COLUMNS.items():
+            if column not in columns:
+                conn.execute(f"ALTER TABLE listings ADD COLUMN {column} {definition}")
+                logger.info("listings.%s 칸을 추가했습니다.", column)
         if path:
+            conn.commit()
             _ready_paths.add(path)
 
 
@@ -211,8 +271,24 @@ class ListingIn(BaseModel):
     move_in_date: str = Field(default="", max_length=60)
     is_illegal_building: str = Field(default="", max_length=10)
     options: list[str] = Field(default_factory=list)
+    feature_summary: str = Field(default="", max_length=200)
     description: str = Field(default="", max_length=4000)
-    memo: str = Field(default="", max_length=2000)
+    memo: str = Field(default="", max_length=4000)
+    # 한방 매물등록 화면 기준 항목
+    internal_no: str = Field(default="", max_length=30)
+    rental_type: str = Field(default="", max_length=20)
+    move_in_immediate: bool = False
+    building_name: str = Field(default="", max_length=100)
+    building_location: str = Field(default="", max_length=200)
+    loan_amount: Optional[float] = None
+    loan_ratio: str = Field(default="", max_length=30)
+    heating_method: str = Field(default="", max_length=20)
+    heating_fuel: str = Field(default="", max_length=20)
+    household_parking: Optional[float] = None
+    duplex: str = Field(default="", max_length=10)
+    building_use: str = Field(default="", max_length=40)
+    show_on_map: bool = False
+    floor_as_tier: bool = False
     # 공적장부 4종 요약(받은 종류·항목만 겹쳐 넣는다)
     public_records: dict = Field(default_factory=dict)
 
@@ -232,11 +308,30 @@ TEXT_FIELDS = (
     "elevator",
     "move_in_date",
     "is_illegal_building",
+    "feature_summary",
     "description",
     "memo",
+    "internal_no",
+    "rental_type",
+    "building_name",
+    "building_location",
+    "loan_ratio",
+    "heating_method",
+    "heating_fuel",
+    "duplex",
+    "building_use",
 )
-NUMBER_FIELDS = ("exclusive_area", "supply_area", "deposit", "monthly_rent", "mgmt_fee")
+NUMBER_FIELDS = (
+    "exclusive_area",
+    "supply_area",
+    "deposit",
+    "monthly_rent",
+    "mgmt_fee",
+    "loan_amount",
+    "household_parking",
+)
 INT_FIELDS = ("rooms", "bathrooms")
+BOOL_FIELDS = ("move_in_immediate", "show_on_map", "floor_as_tier")
 
 
 # --------------------------------------------------------------------------
@@ -337,8 +432,24 @@ def listing_dict(row: sqlite3.Row, photos: Optional[list[dict]] = None, document
         "move_in_date": row["move_in_date"] or "",
         "is_illegal_building": row["is_illegal_building"] or "",
         "options": [str(item) for item in _json_load(row["options"], [])],
+        "feature_summary": row["feature_summary"] or "",
         "description": row["description"] or "",
         "memo": row["memo"] or "",
+        # 한방 매물등록 화면 기준 항목
+        "internal_no": row["internal_no"] or "",
+        "rental_type": row["rental_type"] or "",
+        "move_in_immediate": bool(row["move_in_immediate"]),
+        "building_name": row["building_name"] or "",
+        "building_location": row["building_location"] or "",
+        "loan_amount": row["loan_amount"],
+        "loan_ratio": row["loan_ratio"] or "",
+        "heating_method": row["heating_method"] or "",
+        "heating_fuel": row["heating_fuel"] or "",
+        "household_parking": row["household_parking"],
+        "duplex": row["duplex"] or "",
+        "building_use": row["building_use"] or "",
+        "show_on_map": bool(row["show_on_map"]),
+        "floor_as_tier": bool(row["floor_as_tier"]),
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
         "photos": _signed_photos(photos if photos is not None else listing_photos.photo_list(row["id"])),
@@ -546,14 +657,28 @@ def ad_check(data: dict) -> dict:
         add("total_floors", "총층수", "warning", "총층수가 비어 있습니다.")
     else:
         add("total_floors", "총층수", "ok", f"총 {data['total_floors']}층")
-    if not (data.get("move_in_date") or "").strip():
+    if not (data.get("move_in_immediate") or (data.get("move_in_date") or "").strip()):
         add("move_in_date", "입주가능일", "warning", "입주가능일이 비어 있습니다(즉시입주/협의 등).")
+    elif data.get("move_in_immediate"):
+        add("move_in_date", "입주가능일", "ok", "즉시입주")
     else:
-        add("move_in_date", "입주가능일", "ok", data["move_in_date"])
+        add("move_in_date", "입주가능일", "ok", str(data["move_in_date"]))
     if not (data.get("rooms") is not None or (data.get("listing_type") or "").startswith("원룸")):
         add("rooms", "방 수", "info", "방 수를 넣으면 광고가 더 분명해집니다.")
 
     # 7) 광고 설명과 중개사무소 정보
+    feature = (data.get("feature_summary") or "").strip()
+    if feature and len(feature) > FEATURE_SUMMARY_MAX:
+        add(
+            "feature_summary",
+            "매물 특징",
+            "warning",
+            f"매물 특징이 {len(feature)}자입니다. {FEATURE_SUMMARY_MAX}자 이내로 줄이세요.",
+        )
+    elif feature:
+        add("feature_summary", "매물 특징", "ok", f"{len(feature)}자")
+    else:
+        add("feature_summary", "매물 특징", "info", "매물 특징을 40자 이내로 한 줄 적으면 목록에서 눈에 띕니다.")
     description = (data.get("description") or "").strip()
     if not description:
         add("description", "광고 설명", "info", "광고 설명이 비어 있습니다.")
@@ -628,11 +753,13 @@ def normalize_payload(payload: ListingIn, existing: dict | None = None) -> dict:
     data["mgmt_is_fixed"] = base.get("mgmt_is_fixed", True)
     data["mgmt_items"] = base.get("mgmt_items", [])
     data["options"] = base.get("options", [])
+    for field in BOOL_FIELDS:
+        data[field] = bool(base.get(field, False))
     data["public_records"] = base.get("public_records") or listing_records.empty_public_records()
 
     for field in TEXT_FIELDS:
         if existing is None or field in provided:
-            limit = {"description": 2000, "memo": 2000}.get(field, 300)
+            limit = {"description": 2000, "memo": 2000, "feature_summary": 200}.get(field, 300)
             data[field] = _clean_text(getattr(payload, field), limit)
     for field in NUMBER_FIELDS:
         if existing is None or field in provided:
@@ -646,6 +773,9 @@ def normalize_payload(payload: ListingIn, existing: dict | None = None) -> dict:
             data[field] = int(number) if number is not None and number >= 0 else None
     if existing is None or "mgmt_is_fixed" in provided:
         data["mgmt_is_fixed"] = bool(payload.mgmt_is_fixed)
+    for field in BOOL_FIELDS:
+        if existing is None or field in provided:
+            data[field] = bool(getattr(payload, field))
     if existing is None or "mgmt_items" in provided:
         data["mgmt_items"] = _mgmt_items([item.model_dump() for item in payload.mgmt_items])
     if existing is None or "options" in provided:
@@ -670,6 +800,16 @@ def normalize_payload(payload: ListingIn, existing: dict | None = None) -> dict:
             status_code=422,
             detail=f"광고 설명은 {DESCRIPTION_MAX}자 이내로 입력하세요(현재 {len(data['description'] or '')}자).",
         )
+    if (existing is None or "feature_summary" in provided) and len(data.get("feature_summary") or "") > FEATURE_SUMMARY_MAX:
+        raise HTTPException(
+            status_code=422,
+            detail=f"매물 특징은 {FEATURE_SUMMARY_MAX}자 이내로 입력하세요(현재 {len(data['feature_summary'] or '')}자).",
+        )
+    if (existing is None or "memo" in provided) and len(data.get("memo") or "") > MEMO_MAX:
+        raise HTTPException(
+            status_code=422,
+            detail=f"비공개 메모는 {MEMO_MAX:,}자 이내로 입력하세요(현재 {len(data['memo'] or '')}자).",
+        )
     if trade in ("전세", "매매") and data.get("monthly_rent") is not None:
         # 전세·매매에 월세가 남아 있으면 광고에 잘못 표시되므로 지운다.
         data["monthly_rent"] = None
@@ -680,89 +820,80 @@ def normalize_payload(payload: ListingIn, existing: dict | None = None) -> dict:
     return data
 
 
+def _row_values(data: dict) -> tuple:
+    """INSERT·UPDATE 에서 같은 순서로 쓰는 값 목록."""
+    return (
+        data["title"],
+        data["listing_type"],
+        data["trade_type"],
+        data["address"],
+        data["dong_ho"],
+        data["floor"],
+        data["total_floors"],
+        data["exclusive_area"],
+        data["supply_area"],
+        data["deposit"],
+        data["monthly_rent"],
+        data["mgmt_fee"],
+        1 if data["mgmt_is_fixed"] else 0,
+        json.dumps(data["mgmt_items"], ensure_ascii=False),
+        data["rooms"],
+        data["bathrooms"],
+        data["direction"],
+        data["direction_basis"],
+        data["approval_date"],
+        data["parking"],
+        data["elevator"],
+        data["move_in_date"],
+        data["is_illegal_building"],
+        json.dumps(data["options"], ensure_ascii=False),
+        data["feature_summary"],
+        data["description"],
+        data["memo"],
+        data["internal_no"],
+        data["rental_type"],
+        1 if data["move_in_immediate"] else 0,
+        data["building_name"],
+        data["building_location"],
+        data["loan_amount"],
+        data["loan_ratio"],
+        data["heating_method"],
+        data["heating_fuel"],
+        data["household_parking"],
+        data["duplex"],
+        data["building_use"],
+        1 if data["show_on_map"] else 0,
+        1 if data["floor_as_tier"] else 0,
+        json.dumps(data["public_records"], ensure_ascii=False),
+    )
+
+
+_ROW_COLUMNS = (
+    "title, listing_type, trade_type, address, dong_ho, floor, total_floors, "
+    "exclusive_area, supply_area, deposit, monthly_rent, mgmt_fee, mgmt_is_fixed, "
+    "mgmt_items, rooms, bathrooms, direction, direction_basis, approval_date, "
+    "parking, elevator, move_in_date, is_illegal_building, options, feature_summary, "
+    "description, memo, internal_no, rental_type, move_in_immediate, building_name, "
+    "building_location, loan_amount, loan_ratio, heating_method, heating_fuel, "
+    "household_parking, duplex, building_use, show_on_map, floor_as_tier, public_records"
+)
+
+
 def _create(conn: sqlite3.Connection, data: dict) -> int:
     stamp = now_iso()
+    placeholders = ", ".join(["?"] * (_ROW_COLUMNS.count(",") + 1))
     cursor = conn.execute(
-        """INSERT INTO listings(title, listing_type, trade_type, address, dong_ho, floor, total_floors,
-                                exclusive_area, supply_area, deposit, monthly_rent, mgmt_fee, mgmt_is_fixed,
-                                mgmt_items, rooms, bathrooms, direction, direction_basis, approval_date,
-                                parking, elevator, move_in_date, is_illegal_building, options, description, memo,
-                                public_records, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (
-            data["title"],
-            data["listing_type"],
-            data["trade_type"],
-            data["address"],
-            data["dong_ho"],
-            data["floor"],
-            data["total_floors"],
-            data["exclusive_area"],
-            data["supply_area"],
-            data["deposit"],
-            data["monthly_rent"],
-            data["mgmt_fee"],
-            1 if data["mgmt_is_fixed"] else 0,
-            json.dumps(data["mgmt_items"], ensure_ascii=False),
-            data["rooms"],
-            data["bathrooms"],
-            data["direction"],
-            data["direction_basis"],
-            data["approval_date"],
-            data["parking"],
-            data["elevator"],
-            data["move_in_date"],
-            data["is_illegal_building"],
-            json.dumps(data["options"], ensure_ascii=False),
-            data["description"],
-            data["memo"],
-            json.dumps(data["public_records"], ensure_ascii=False),
-            stamp,
-            stamp,
-        ),
+        f"INSERT INTO listings({_ROW_COLUMNS}, created_at, updated_at) VALUES ({placeholders}, ?, ?)",
+        _row_values(data) + (stamp, stamp),
     )
     return int(cursor.lastrowid)
 
 
 def _update(conn: sqlite3.Connection, listing_id: int, data: dict) -> None:
+    assignments = ", ".join(f"{column.strip()} = ?" for column in _ROW_COLUMNS.split(","))
     conn.execute(
-        """UPDATE listings SET title = ?, listing_type = ?, trade_type = ?, address = ?, dong_ho = ?, floor = ?,
-                  total_floors = ?, exclusive_area = ?, supply_area = ?, deposit = ?, monthly_rent = ?,
-                  mgmt_fee = ?, mgmt_is_fixed = ?, mgmt_items = ?, rooms = ?, bathrooms = ?, direction = ?,
-                  direction_basis = ?, approval_date = ?, parking = ?, elevator = ?, move_in_date = ?,
-                  is_illegal_building = ?, options = ?, description = ?, memo = ?, public_records = ?, updated_at = ?
-           WHERE id = ?""",
-        (
-            data["title"],
-            data["listing_type"],
-            data["trade_type"],
-            data["address"],
-            data["dong_ho"],
-            data["floor"],
-            data["total_floors"],
-            data["exclusive_area"],
-            data["supply_area"],
-            data["deposit"],
-            data["monthly_rent"],
-            data["mgmt_fee"],
-            1 if data["mgmt_is_fixed"] else 0,
-            json.dumps(data["mgmt_items"], ensure_ascii=False),
-            data["rooms"],
-            data["bathrooms"],
-            data["direction"],
-            data["direction_basis"],
-            data["approval_date"],
-            data["parking"],
-            data["elevator"],
-            data["move_in_date"],
-            data["is_illegal_building"],
-            json.dumps(data["options"], ensure_ascii=False),
-            data["description"],
-            data["memo"],
-            json.dumps(data["public_records"], ensure_ascii=False),
-            now_iso(),
-            listing_id,
-        ),
+        f"UPDATE listings SET {assignments}, updated_at = ? WHERE id = ?",
+        _row_values(data) + (now_iso(), listing_id),
     )
 
 
@@ -850,7 +981,15 @@ def listings_meta() -> dict:
         "direction_bases": DIRECTION_BASES,
         "options": COMMON_OPTIONS,
         "illegal_building": ILLEGAL_BUILDING_LABELS,
+        "rental_types": RENTAL_TYPES,
+        "loan_ratios": LOAN_RATIOS,
+        "heating_methods": HEATING_METHODS,
+        "heating_fuels": HEATING_FUELS,
+        "duplex_options": DUPLEX_OPTIONS,
+        "building_uses": BUILDING_USES,
         "description_max": DESCRIPTION_MAX,
+        "feature_summary_max": FEATURE_SUMMARY_MAX,
+        "memo_max": MEMO_MAX,
     }
 
 
@@ -1029,7 +1168,18 @@ def list_listings(
     term = (q or "").strip()
     if term:
         like = f"%{term.lower()}%"
-        columns = ("title", "address", "dong_ho", "description", "memo", "listing_type", "trade_type")
+        columns = (
+            "title",
+            "address",
+            "dong_ho",
+            "description",
+            "memo",
+            "listing_type",
+            "trade_type",
+            "internal_no",
+            "building_name",
+            "feature_summary",
+        )
         clauses.append("(" + " OR ".join(f"LOWER(COALESCE({column}, '')) LIKE ?" for column in columns) + ")")
         values.extend([like] * len(columns))
     if (listing_type or "").strip():
@@ -1337,6 +1487,9 @@ def _apply_fields(conn: sqlite3.Connection, listing_id: int, fields: dict, overw
             "elevator": "엘리베이터",
             "is_illegal_building": "위반건축물",
             "address": "소재지",
+            "building_use": "건축물용도",
+            "building_name": "건물명",
+            "internal_no": "내매물번호",
         }
         db.log(
             conn,

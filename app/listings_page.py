@@ -9,15 +9,27 @@ from __future__ import annotations
 from fastapi.responses import HTMLResponse
 
 from .listings import (
+    BUILDING_USES,
     COMMON_OPTIONS,
     DESCRIPTION_MAX,
+    DUPLEX_OPTIONS,
     DIRECTION_BASES,
     DIRECTIONS,
+    FEATURE_SUMMARY_MAX,
+    HEATING_FUELS,
+    HEATING_METHODS,
     ILLEGAL_BUILDING_LABELS,
     LISTING_TYPES,
+    LOAN_RATIOS,
+    MEMO_MAX,
     OFFICE,
+    RENTAL_TYPES,
     TRADE_TYPES,
 )
+
+
+def _datalist_options(values: list[str]) -> str:
+    return "".join(f'<option value="{value}"></option>' for value in values)
 
 
 def _options(values: list[str], selected: str = "", empty: str = "") -> str:
@@ -159,6 +171,9 @@ HTML = """<!DOCTYPE html>
   .desc-head .left{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
   #descCount.ok{color:var(--muted)}
   #descCount.over{color:var(--danger);font-weight:800}
+  .fld-label{font-size:11.5px;font-weight:700;color:var(--muted);letter-spacing:.1px}
+  .char-count{font-size:11.5px;color:var(--muted)}
+  .char-count.over{color:var(--danger);font-weight:800}
 
   .checks{display:flex;flex-direction:column;gap:6px;margin-top:10px}
   .check-row{display:flex;gap:8px;align-items:flex-start;font-size:12.8px;padding:7px 9px;border-radius:9px;background:#fafbfe;border:1px solid var(--line)}
@@ -250,33 +265,43 @@ HTML = """<!DOCTYPE html>
       <div class="card-body">
         <form id="form" autocomplete="off" onsubmit="return false">
           <div class="form-grid">
-            <div class="sect s4">기본 정보</div>
-            <label class="fld s2"><span>매물 제목</span><input name="title" id="title" placeholder="비우면 주소로 자동 생성"></label>
+            <div class="sect s4">기본 · 상태</div>
+            <label class="fld"><span>내매물번호</span><input name="internal_no" id="internal_no" placeholder="예: 4"></label>
             <label class="fld"><span>매물 종류</span><select name="listing_type" id="listing_type">__LISTING_TYPES__</select></label>
-            <label class="fld"><span>거래 형태</span><select name="trade_type" id="trade_type">__TRADE_TYPES__</select></label>
+            <label class="fld"><span>거래 구분</span><select name="trade_type" id="trade_type">__TRADE_TYPES__</select></label>
+            <label class="fld"><span>임대 구분</span><select name="rental_type" id="rental_type">__RENTAL_TYPES__</select></label>
+            <label class="fld s2"><span>매물 제목</span><input name="title" id="title" placeholder="비우면 주소로 자동 생성"></label>
+            <label class="fld"><span>입주가능일</span><input name="move_in_date" id="move_in_date" placeholder="2027-01-05"></label>
+            <label class="chip" style="align-self:end;margin-bottom:2px"><input type="checkbox" id="move_in_immediate" name="move_in_immediate"><span>즉시입주</span></label>
+            <label class="fld s2"><span>위반건축물 여부 (건축물대장 확인)</span><select name="is_illegal_building" id="is_illegal_building">__ILLEGAL__</select></label>
 
+            <div class="sect s4">소재지 주소</div>
             <div class="s2" style="display:flex;flex-direction:column;gap:3px;min-width:0">
-              <span style="font-size:11.5px;font-weight:700;color:var(--muted);letter-spacing:.1px">소재지 주소</span>
+              <span class="fld-label">소재지 주소</span>
               <div style="display:flex;gap:6px;align-items:center">
                 <input name="address" id="address" placeholder="서울 성동구 사근동 49">
                 <button type="button" class="btn mini primary" id="btnLookup" style="flex:0 0 auto;white-space:nowrap;padding:8px 10px">🔍 건축물·토지 조회</button>
               </div>
               <div class="gen-info" id="lookupInfo" style="min-height:0"></div>
             </div>
-            <label class="fld"><span>동</span><input name="dong_name" id="dong_name" placeholder="없으면 비움 (예: 103)" title="동 이름·번호. 빌라처럼 동이 없으면 비워 두세요."></label>
+            <label class="fld"><span>동</span><input name="dong_name" id="dong_name" placeholder="없으면 비움" title="동 이름·번호. 빌라처럼 동이 없으면 비워 두세요."></label>
             <label class="fld"><span>호수</span><input name="ho_name" id="ho_name" placeholder="예: 301" title="호수 (예: 301)"></label>
+
+            <div class="sect s4">기본정보</div>
+            <label class="fld s2"><span>건물명</span><input name="building_name" id="building_name" placeholder="예: 한양빌라"></label>
+            <label class="fld s2"><span>건물위치</span><input name="building_location" id="building_location" placeholder="예: 사근동 49"></label>
             <label class="fld"><span>해당층</span><input name="floor" id="floor" placeholder="3 (반지하·옥탑도 그대로)"></label>
-            <label class="fld"><span>총층수</span><input name="total_floors" id="total_floors" placeholder="5"></label>
+            <label class="fld"><span>지상 총층수</span><input name="total_floors" id="total_floors" placeholder="5"></label>
             <label class="fld"><span>방향</span><select name="direction" id="direction">__DIRECTIONS__</select></label>
             <label class="fld"><span>방향 기준</span><select name="direction_basis" id="direction_basis">__DIRECTION_BASES__</select></label>
             <label class="fld"><span>방 수</span><input name="rooms" id="rooms" type="number" min="0" step="1" placeholder="2"></label>
             <label class="fld"><span>욕실 수</span><input name="bathrooms" id="bathrooms" type="number" min="0" step="1" placeholder="1"></label>
 
-            <div class="sect s4">면적 · 가격</div>
-            <label class="fld"><span>전용면적 (㎡)</span><input name="exclusive_area" id="exclusive_area" type="number" min="0" step="0.01" placeholder="39.6"></label>
-            <label class="fld"><span>공급면적 (㎡)</span><input name="supply_area" id="supply_area" type="number" min="0" step="0.01" placeholder="52.3"></label>
+            <div class="sect s4">금액정보</div>
             <label class="fld"><span>보증금 / 매매가 (만원)</span><input name="deposit" id="deposit" type="number" min="0" step="1" placeholder="1000"></label>
             <label class="fld"><span>월세 (만원)</span><input name="monthly_rent" id="monthly_rent" type="number" min="0" step="1" placeholder="50"></label>
+            <label class="fld"><span>융자금 (만원)</span><input name="loan_amount" id="loan_amount" type="number" min="0" step="1" placeholder="0"></label>
+            <label class="fld"><span>융자금 비율</span><input name="loan_ratio" id="loan_ratio" list="loanRatioList" placeholder="융자금 없음"></label>
             <label class="fld"><span>관리비 (만원)</span><input name="mgmt_fee" id="mgmt_fee" type="number" min="0" step="0.1" placeholder="8"></label>
             <label class="chip" style="align-self:end;margin-bottom:2px"><input type="checkbox" id="mgmt_is_fixed" checked><span>관리비 정액</span></label>
             <div class="s4">
@@ -285,24 +310,32 @@ HTML = """<!DOCTYPE html>
               <button type="button" class="btn mini" id="btnAddMgmt">+ 비목 추가</button>
             </div>
 
-            <div class="sect s4">건물 · 입주</div>
-            <label class="fld"><span>사용승인일</span><input name="approval_date" id="approval_date" placeholder="2015-03-02"></label>
+            <div class="sect s4">면적정보</div>
+            <label class="fld s2"><span>공급면적 (㎡)</span><input name="supply_area" id="supply_area" type="number" min="0" step="0.01" placeholder="52.3"></label>
+            <label class="fld s2"><span>전용면적 (㎡)</span><input name="exclusive_area" id="exclusive_area" type="number" min="0" step="0.01" placeholder="39.6"></label>
+
+            <div class="sect s4">기타정보</div>
+            <label class="fld"><span>승강기</span><select name="elevator" id="elevator"><option value=""></option><option>있음</option><option>없음</option></select></label>
             <label class="fld"><span>주차</span><input name="parking" id="parking" placeholder="1대 가능 / 불가"></label>
-            <label class="fld"><span>엘리베이터</span><select name="elevator" id="elevator"><option value=""></option><option>있음</option><option>없음</option></select></label>
-            <label class="fld"><span>입주가능일</span><input name="move_in_date" id="move_in_date" placeholder="즉시입주 / 2027-01-05"></label>
-            <label class="fld s2"><span>위반건축물 여부 (건축물대장 확인)</span><select name="is_illegal_building" id="is_illegal_building">__ILLEGAL__</select></label>
+            <label class="fld"><span>가구당 주차 (대)</span><input name="household_parking" id="household_parking" type="number" min="0" step="0.1" placeholder="0.0"></label>
+            <label class="fld"><span>난방방식</span><select name="heating_method" id="heating_method">__HEATING_METHODS__</select></label>
+            <label class="fld"><span>난방연료</span><select name="heating_fuel" id="heating_fuel">__HEATING_FUELS__</select></label>
+            <label class="fld"><span>복층여부</span><select name="duplex" id="duplex">__DUPLEX_OPTIONS__</select></label>
+            <label class="fld"><span>건축물용도</span><input name="building_use" id="building_use" list="buildingUseList" placeholder="예: 단독주택"></label>
+            <label class="fld"><span>사용승인일</span><input name="approval_date" id="approval_date" placeholder="2015-03-02"></label>
 
-            <div class="sect s4">📑 공적장부 4종 관리 &amp; 자동 채우기 <span class="hint" style="font-weight:500">— 문서를 올리면 면적·층수·위반건축물 같은 값을 읽어 매물 칸에 넣습니다.</span></div>
-            <div class="s4" id="recordsWrap"></div>
-            <div class="s4 gen-info" id="recInfo"></div>
-
-            <div class="sect s4">옵션</div>
-            <div class="chips s4">__OPTION_CHIPS__</div>
-
-            <div class="sect s4">광고 설명 · 사진</div>
+            <div class="sect s4">매물특징 · 설명 · 메모</div>
+            <div class="s4">
+              <div class="desc-head">
+                <span class="fld-label">매물특징 &lt;주요내용&gt; — 40자 이내</span>
+                <span class="char-count ok" id="featCount">0 / 40자</span>
+              </div>
+              <input name="feature_summary" id="feature_summary" maxlength="40" placeholder="예: 한양대역 3분 역세권, 리모델링 깨끗한 투룸">
+            </div>
             <div class="s4">
               <div class="desc-head">
                 <div class="left">
+                  <span class="fld-label">매물설명 &lt;상세내용&gt;</span>
                   <select id="genTarget" style="max-width:150px">
                     <option value="대학생·직장인">대학생·직장인</option>
                     <option value="대학생">대학생</option>
@@ -313,13 +346,33 @@ HTML = """<!DOCTYPE html>
                   </select>
                   <button type="button" class="btn mini primary" id="btnGen">✨ 주소 기반 홍보 문구 자동 생성</button>
                 </div>
-                <span class="hint" id="descCount">0 / 1,000자</span>
+                <span class="char-count ok" id="descCount">0 / 1,000자</span>
               </div>
               <textarea name="description" id="description" rows="7" placeholder="[제목] … [교통·입지] … [매물 정보] …"></textarea>
               <div class="gen-info" id="genInfo"></div>
             </div>
-            <label class="fld s4"><span>비공개 메모 (비밀번호·임대인 연락처 — 광고에 나가지 않습니다)</span><textarea name="memo" id="memo" rows="2"></textarea></label>
+            <div class="s4">
+              <div class="desc-head">
+                <span class="fld-label">비공개 메모 — 1,500자 이내 (비밀번호·임대인 연락처 — 광고에 나가지 않습니다)</span>
+                <span class="char-count ok" id="memoCount">0 / 1,500자</span>
+              </div>
+              <textarea name="memo" id="memo" maxlength="1500" rows="2"></textarea>
+            </div>
 
+            <div class="sect s4">공개 옵션</div>
+            <div class="chips s4">
+              <label class="chip"><input type="checkbox" id="show_on_map" name="show_on_map"><span>지도에 표시</span></label>
+              <label class="chip"><input type="checkbox" id="floor_as_tier" name="floor_as_tier"><span>층을 저·중·고로 표시</span></label>
+            </div>
+
+            <div class="sect s4">📑 공적장부 4종 관리 &amp; 자동 채우기 <span class="hint" style="font-weight:500">— 문서를 올리면 면적·층수·위반건축물 같은 값을 읽어 매물 칸에 넣습니다.</span></div>
+            <div class="s4" id="recordsWrap"></div>
+            <div class="s4 gen-info" id="recInfo"></div>
+
+            <div class="sect s4">옵션</div>
+            <div class="chips s4">__OPTION_CHIPS__</div>
+
+            <div class="sect s4">사진</div>
             <div class="s4 upload">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
                 <b style="font-size:12.5px">사진</b>
@@ -329,6 +382,8 @@ HTML = """<!DOCTYPE html>
               <div class="photos" id="thumbs"></div>
             </div>
           </div>
+          <datalist id="loanRatioList">__LOAN_RATIO_LIST__</datalist>
+          <datalist id="buildingUseList">__BUILDING_USE_LIST__</datalist>
 
           <div class="row-actions">
             <button type="button" class="btn primary" id="btnSave">저장</button>
@@ -370,6 +425,8 @@ HTML = """<!DOCTYPE html>
 
 <script>
 const MAX_DESC = __DESC_MAX__;
+const MAX_FEAT = __FEATURE_MAX__;
+const MAX_MEMO = __MEMO_MAX__;
 const state = { listings: [], current: null, photos: [], draft: [], check: null, documents: {}, draftRecords: [] };
 
 const $ = (id) => document.getElementById(id);
@@ -553,13 +610,20 @@ function clearForm() {
   $('photoInput').value = '';
   renderPhotos();
   updateDescCount();
+  updateFeatCount();
+  updateMemoCount();
   renderList();
 }
 
 function fillForm(item) {
   ['title','listing_type','trade_type','address','floor','total_floors','direction','direction_basis',
    'rooms','bathrooms','exclusive_area','supply_area','deposit','monthly_rent','mgmt_fee','approval_date','parking',
-   'elevator','move_in_date','is_illegal_building','description','memo'].forEach((key) => setValue(key, item[key]));
+   'elevator','move_in_date','is_illegal_building','feature_summary','description','memo',
+   'internal_no','rental_type','building_name','building_location','loan_amount','loan_ratio',
+   'heating_method','heating_fuel','household_parking','duplex','building_use'].forEach((key) => setValue(key, item[key]));
+  $('move_in_immediate').checked = !!item.move_in_immediate;
+  $('show_on_map').checked = !!item.show_on_map;
+  $('floor_as_tier').checked = !!item.floor_as_tier;
   const dongHo = splitDongHo(item.dong_ho);
   setValue('dong_name', dongHo.dong);
   setValue('ho_name', dongHo.ho);
@@ -579,6 +643,8 @@ function fillForm(item) {
   $('photoInput').value = '';
   renderPhotos();
   updateDescCount();
+  updateFeatCount();
+  updateMemoCount();
   $('genInfo').textContent = '';
 }
 
@@ -621,8 +687,23 @@ function collectForm() {
     move_in_date: $('move_in_date').value.trim(),
     is_illegal_building: $('is_illegal_building').value,
     options: Array.from(document.querySelectorAll('input[name=option]:checked')).map((box) => box.value),
+    feature_summary: $('feature_summary').value.trim(),
     description: $('description').value,
     memo: $('memo').value,
+    internal_no: $('internal_no').value.trim(),
+    rental_type: $('rental_type').value,
+    move_in_immediate: $('move_in_immediate').checked,
+    building_name: $('building_name').value.trim(),
+    building_location: $('building_location').value.trim(),
+    loan_amount: num($('loan_amount').value),
+    loan_ratio: $('loan_ratio').value.trim(),
+    heating_method: $('heating_method').value,
+    heating_fuel: $('heating_fuel').value,
+    household_parking: num($('household_parking').value),
+    duplex: $('duplex').value,
+    building_use: $('building_use').value.trim(),
+    show_on_map: $('show_on_map').checked,
+    floor_as_tier: $('floor_as_tier').checked,
     public_records: collectRecords(),
   };
   return payload;
@@ -638,10 +719,13 @@ function setIfEmpty(el, value) {
 
 function applyLookup(result) {
   const fields = result.fields || {};
-  let filled = 0;
-  ['approval_date', 'total_floors', 'exclusive_area', 'supply_area', 'parking', 'elevator', 'is_illegal_building']
-    .forEach((key) => { if (setIfEmpty($(key), fields[key])) filled += 1; });
   const records = result.records || {};
+  let filled = 0;
+  ['approval_date', 'total_floors', 'exclusive_area', 'supply_area', 'parking', 'elevator', 'is_illegal_building', 'building_use']
+    .forEach((key) => { if (setIfEmpty($(key), fields[key])) filled += 1; });
+  if (setIfEmpty($('building_location'), result.jibun)) filled += 1;
+  const mainUse = fields.building_use || ((records.building || {}).main_use) || '';
+  if (setIfEmpty($('building_use'), mainUse)) filled += 1;
   Object.keys(records).forEach((kind) => {
     const block = document.querySelector('#recordsWrap .rec[data-kind="' + kind + '"]');
     if (!block) return;
@@ -691,11 +775,23 @@ async function lookupAddress() {
   }
 }
 
+function updateCount(id, value, max) {
+  const len = (value || '').length;
+  const el = $(id);
+  el.textContent = len.toLocaleString() + ' / ' + max.toLocaleString() + '자';
+  el.className = 'char-count ' + (len > max ? 'over' : 'ok');
+}
+
 function updateDescCount() {
-  const len = $('description').value.length;
-  const el = $('descCount');
-  el.textContent = len.toLocaleString() + ' / 1,000자';
-  el.className = len > MAX_DESC ? 'over' : 'ok';
+  updateCount('descCount', $('description').value, MAX_DESC);
+}
+
+function updateFeatCount() {
+  updateCount('featCount', $('feature_summary').value, MAX_FEAT);
+}
+
+function updateMemoCount() {
+  updateCount('memoCount', $('memo').value, MAX_MEMO);
 }
 
 /* ── 사진 ─────────────────────────────────────────── */
@@ -794,6 +890,16 @@ async function save() {
   const payload = collectForm();
   if (payload.description && payload.description.length > MAX_DESC) {
     toast('광고 설명은 1,000자 이내로 줄여 주세요.', true);
+    return;
+  }
+  if (payload.feature_summary && payload.feature_summary.length > MAX_FEAT) {
+    toast('매물 특징은 ' + MAX_FEAT + '자 이내로 줄여 주세요.', true);
+    $('feature_summary').focus();
+    return;
+  }
+  if (payload.memo && payload.memo.length > MAX_MEMO) {
+    toast('비공개 메모는 ' + MAX_MEMO.toLocaleString() + '자 이내로 줄여 주세요.', true);
+    $('memo').focus();
     return;
   }
   const btn = $('btnSave');
@@ -1051,6 +1157,8 @@ $('btnDelete').addEventListener('click', deleteListing);
 $('btnGen').addEventListener('click', generateAd);
 $('btnAddMgmt').addEventListener('click', () => addMgmtRow('', null));
 $('description').addEventListener('input', updateDescCount);
+$('feature_summary').addEventListener('input', updateFeatCount);
+$('memo').addEventListener('input', updateMemoCount);
 let searchTimer = null;
 $('q').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(loadList, 250); });
 $('fTrade').addEventListener('change', loadList);
@@ -1105,6 +1213,8 @@ $('btnLogout').addEventListener('click', async (event) => {
   renderRecords({}, {});
   await loadList();
   updateDescCount();
+  updateFeatCount();
+  updateMemoCount();
   try {
     const health = await fetch('/api/health').then((res) => res.json());
     setConn(!!health.ok);
@@ -1303,4 +1413,12 @@ def response() -> HTMLResponse:
     page = page.replace("__ILLEGAL__", _illegal_options())
     page = page.replace("__OPTION_CHIPS__", _option_chips())
     page = page.replace("__DESC_MAX__", str(DESCRIPTION_MAX))
+    page = page.replace("__RENTAL_TYPES__", _options(RENTAL_TYPES, "", "선택"))
+    page = page.replace("__HEATING_METHODS__", _options(HEATING_METHODS, "", "선택"))
+    page = page.replace("__HEATING_FUELS__", _options(HEATING_FUELS, "", "선택"))
+    page = page.replace("__DUPLEX_OPTIONS__", _options(DUPLEX_OPTIONS, "", "선택"))
+    page = page.replace("__LOAN_RATIO_LIST__", _datalist_options(LOAN_RATIOS))
+    page = page.replace("__BUILDING_USE_LIST__", _datalist_options(BUILDING_USES))
+    page = page.replace("__FEATURE_MAX__", str(FEATURE_SUMMARY_MAX))
+    page = page.replace("__MEMO_MAX__", str(MEMO_MAX))
     return HTMLResponse(page, headers={"Cache-Control": "no-store"})
