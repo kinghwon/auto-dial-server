@@ -123,6 +123,7 @@ HTML = """<!DOCTYPE html>
   }
   input:focus,select:focus,textarea:focus{border-color:var(--primary);box-shadow:0 0 0 3px rgba(47,107,237,.12)}
   textarea{resize:vertical;line-height:1.55}
+  #address{min-width:0}
   label.fld{display:flex;flex-direction:column;gap:3px;min-width:0}
   label.fld > span{font-size:11.5px;font-weight:700;color:var(--muted);letter-spacing:.1px}
   .btn{background:#fff;border:1px solid var(--line-strong);color:#3c4a60;padding:8px 13px;border-radius:9px;font-weight:700}
