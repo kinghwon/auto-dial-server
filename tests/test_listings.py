@@ -1531,3 +1531,42 @@ def test_listings_page_has_hangbang_form_fields(client: TestClient):
     positions = [page.index(label) for label in order]
     assert positions == sorted(positions)
     assert page.index("공적장부 4종", positions[-1]) > positions[-1]
+
+
+def test_listings_page_sort_controls(client: TestClient):
+    """매물 목록 정렬: 카드 상단 드롭다운과 표 헤더 클릭 정렬(▲/▼)이 들어 있는지 확인한다."""
+    client.post("/api/listings/auth/login", json={"password": TEST_PASSWORD})
+    html = client.get("/listings").text
+
+    # 1) 정렬 선택 드롭다운 — 기본값 최근 수정 순 + 요청한 기준 전체
+    assert 'id="sortBy"' in html
+    for value, label in (
+        ("recent", "최근 수정 순"),
+        ("name-asc", "매물명 · 호수 순"),
+        ("name-desc", "매물명 · 호수 역순"),
+        ("deposit-asc", "보증금 낮은 순"),
+        ("deposit-desc", "보증금 높은 순"),
+        ("rent-asc", "월세 낮은 순"),
+        ("rent-desc", "월세 높은 순"),
+        ("area-desc", "전용면적 넓은 순"),
+        ("area-asc", "전용면적 좁은 순"),
+        ("floor-desc", "층 높은 순"),
+        ("floor-asc", "층 낮은 순"),
+    ):
+        assert f'<option value="{value}">{label}</option>' in html, (value, label)
+
+    # 2) 표 헤더(매물·가격·면적·층) 클릭 정렬용 표시와 토글 함수
+    for col in ("name", "deposit", "area", "floor"):
+        assert f'data-sort="{col}"' in html, col
+    assert html.count('class="sortable"') == 4
+    assert html.count('class="arrow"') == 4
+    assert "function toggleSort" in html
+    assert "▲" in html and "▼" in html
+
+    # 3) 자연 숫자 정렬(201호 → 202호 → 505호)과 값 없는 매물 맨 뒤로 보내기
+    assert "localeCompare" in html and "numeric: true" in html
+    assert "function sortedListings" in html
+    assert "function floorNumber" in html
+    assert "if (av === null) return 1;" in html
+    # 헤더 클릭과 드롭다운이 같은 정렬 상태를 쓴다
+    assert "$('sortBy').addEventListener('change'" in html

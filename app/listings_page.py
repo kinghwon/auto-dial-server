@@ -155,6 +155,13 @@ HTML = """<!DOCTYPE html>
   #tbl td.c-price span,#tbl td.c-area span{display:block;white-space:nowrap}
   #tbl td.c-price span:first-child{font-weight:700}
   #tbl td.c-price span+span,#tbl td.c-area span+span{color:var(--muted)}
+  /* 정렬: 헤더 클릭(매물·가격·면적·층)과 카드 상단 드롭다운이 같은 정렬 상태를 쓴다. */
+  #tbl th.sortable{cursor:pointer;user-select:none}
+  #tbl th.sortable:hover{color:var(--primary)}
+  #tbl th.sortable.on{color:var(--primary)}
+  #tbl th.sortable .arrow{font-size:10px;margin-left:2px}
+  .list-tools{display:flex;align-items:center;gap:6px;min-width:0}
+  #sortBy{width:auto;max-width:150px;font-size:12.5px;font-weight:700;padding:5px 8px;border-radius:8px;color:#3c4a60}
   /* 목록 카드가 표의 최소폭 때문에 옆 폼 카드를 밀어내지 않게 한다(넘치면 표 안에서 스크롤). */
   .grid2 > .card{min-width:0}
   .muted{color:var(--muted)}
@@ -258,11 +265,26 @@ HTML = """<!DOCTYPE html>
     <section class="card">
       <div class="card-head">
         <div><h2>매물 목록</h2><div class="sub" id="listSub">최근 수정 순</div></div>
-        <button class="btn mini" id="btnReload">새로고침</button>
+        <div class="list-tools">
+          <select id="sortBy" aria-label="매물 정렬" title="정렬 기준">
+            <option value="recent">최근 수정 순</option>
+            <option value="name-asc">매물명 · 호수 순</option>
+            <option value="name-desc">매물명 · 호수 역순</option>
+            <option value="deposit-asc">보증금 낮은 순</option>
+            <option value="deposit-desc">보증금 높은 순</option>
+            <option value="rent-asc">월세 낮은 순</option>
+            <option value="rent-desc">월세 높은 순</option>
+            <option value="area-desc">전용면적 넓은 순</option>
+            <option value="area-asc">전용면적 좁은 순</option>
+            <option value="floor-desc">층 높은 순</option>
+            <option value="floor-asc">층 낮은 순</option>
+          </select>
+          <button class="btn mini" id="btnReload">새로고침</button>
+        </div>
       </div>
       <div class="table-wrap">
         <table id="tbl">
-          <thead><tr><th>매물</th><th>거래</th><th>가격</th><th>면적</th><th>층</th><th>사진</th><th>점검</th></tr></thead>
+          <thead><tr><th class="sortable" data-sort="name" title="클릭해 정렬">매물<span class="arrow"></span></th><th>거래</th><th class="sortable" data-sort="deposit" title="클릭해 정렬(보증금 기준)">가격<span class="arrow"></span></th><th class="sortable" data-sort="area" title="클릭해 정렬(전용면적 기준)">면적<span class="arrow"></span></th><th class="sortable" data-sort="floor" title="클릭해 정렬">층<span class="arrow"></span></th><th>사진</th><th>점검</th></tr></thead>
           <tbody id="tbody"><tr><td colspan="7" class="empty">불러오는 중…</td></tr></tbody>
         </table>
       </div>
@@ -440,7 +462,7 @@ HTML = """<!DOCTYPE html>
 const MAX_DESC = __DESC_MAX__;
 const MAX_FEAT = __FEATURE_MAX__;
 const MAX_MEMO = __MEMO_MAX__;
-const state = { listings: [], current: null, photos: [], draft: [], check: null, documents: {}, draftRecords: [] };
+const state = { listings: [], current: null, photos: [], draft: [], check: null, documents: {}, draftRecords: [], sort: 'recent' };
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -527,14 +549,131 @@ function badgeFor(item) {
   return '<span class="badge b-warn">확인 ' + item.check_warnings + '</span>';
 }
 
+/* ── 목록 정렬 ─────────────────────────────────────── */
+const SORT_LABELS = {
+  'recent': '최근 수정 순',
+  'name-asc': '매물명 · 호수 순',
+  'name-desc': '매물명 · 호수 역순',
+  'deposit-asc': '보증금 낮은 순',
+  'deposit-desc': '보증금 높은 순',
+  'rent-asc': '월세 낮은 순',
+  'rent-desc': '월세 높은 순',
+  'area-desc': '전용면적 넓은 순',
+  'area-asc': '전용면적 좁은 순',
+  'floor-desc': '층 높은 순',
+  'floor-asc': '층 낮은 순'
+};
+
+function toNumber(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(String(value).replace(/,/g, '').trim());
+  return isNaN(n) ? null : n;
+}
+
+function floorNumber(item) {
+  const raw = String(item && item.floor !== null && item.floor !== undefined ? item.floor : '').trim();
+  if (!raw) return null;
+  const found = raw.match(/-?\\d+(?:\\.\\d+)?/);
+  if (!found) return null;
+  let n = Number(found[0]);
+  if (/지하/i.test(raw) && n > 0) n = -n;
+  return n;
+}
+
+function listingNameKey(item) {
+  return [item.title || '', item.dong_ho || ''].filter(Boolean).join(' ');
+}
+
+function compareNatural(a, b) {
+  return String(a || '').localeCompare(String(b || ''), 'ko', {numeric: true, sensitivity: 'base'});
+}
+
+function sortValue(item, key) {
+  if (key === 'deposit') return toNumber(item.deposit);
+  if (key === 'rent') return toNumber(item.monthly_rent);
+  if (key === 'area') return toNumber(item.exclusive_area);
+  if (key === 'floor') return floorNumber(item);
+  return null;
+}
+
+function sortedListings() {
+  const list = state.listings.slice();
+  const sort = state.sort || 'recent';
+  if (sort === 'recent') return list;
+  const dash = sort.indexOf('-');
+  const key = dash === -1 ? sort : sort.slice(0, dash);
+  const dir = dash === -1 ? 'asc' : sort.slice(dash + 1);
+  const sign = dir === 'desc' ? -1 : 1;
+  list.sort((a, b) => {
+    if (key === 'name') {
+      const byName = compareNatural(listingNameKey(a), listingNameKey(b));
+      if (byName) return sign * byName;
+    } else {
+      const av = sortValue(a, key);
+      const bv = sortValue(b, key);
+      // 값이 없는 매물은 오름차순·내림차순 모두 맨 뒤로 보낸다.
+      if (av === null && bv === null) { /* 아래 공통 기준으로 */ }
+      else if (av === null) return 1;
+      else if (bv === null) return -1;
+      else if (av !== bv) return sign * (av < bv ? -1 : 1);
+      if (key === 'deposit') {
+        const ar = toNumber(a.monthly_rent);
+        const br = toNumber(b.monthly_rent);
+        if (ar !== null && br !== null && ar !== br) return ar < br ? -1 : 1;
+      }
+    }
+    // 같은 값이면 매물명·호수 순으로 안정되게
+    const tie = compareNatural(listingNameKey(a), listingNameKey(b));
+    if (tie) return tie;
+    return (a.id || 0) - (b.id || 0);
+  });
+  return list;
+}
+
+function updateSortUI() {
+  const sort = state.sort || 'recent';
+  const select = $('sortBy');
+  if (select && select.value !== sort) select.value = sort;
+  const label = $('listSub');
+  if (label) label.textContent = SORT_LABELS[sort] || '최근 수정 순';
+  const dash = sort.indexOf('-');
+  const key = dash === -1 ? '' : sort.slice(0, dash);
+  const dir = dash === -1 ? '' : sort.slice(dash + 1);
+  document.querySelectorAll('#tbl th.sortable').forEach((th) => {
+    const on = th.dataset.sort === key;
+    th.classList.toggle('on', on);
+    const arrow = th.querySelector('.arrow');
+    if (arrow) arrow.textContent = on ? (dir === 'desc' ? '▼' : '▲') : '';
+  });
+}
+
+function setSort(value) {
+  state.sort = SORT_LABELS[value] ? value : 'recent';
+  renderList();
+}
+
+function toggleSort(key) {
+  const sort = state.sort || 'recent';
+  const dash = sort.indexOf('-');
+  const curKey = dash === -1 ? '' : sort.slice(0, dash);
+  const curDir = dash === -1 ? '' : sort.slice(dash + 1);
+  if (curKey === key) {
+    state.sort = key + '-' + (curDir === 'asc' ? 'desc' : 'asc');
+  } else {
+    state.sort = key + '-asc';
+  }
+  renderList();
+}
+
 function renderList() {
   const tbody = $('tbody');
+  updateSortUI();
   if (!state.listings.length) {
     tbody.innerHTML = '<tr><td colspan="7" class="empty">등록된 매물이 없습니다.<br>오른쪽 폼에서 첫 매물을 등록하세요.</td></tr>';
     $('listCount').textContent = '';
     return;
   }
-  tbody.innerHTML = state.listings.map((item) => {
+  tbody.innerHTML = sortedListings().map((item) => {
     const sel = state.current && state.current.id === item.id ? ' class="sel"' : '';
     const sub = [item.listing_type, item.full_address || item.address].filter(Boolean).join(' · ');
     return '<tr data-id="' + item.id + '"' + sel + '>' +
@@ -1183,6 +1322,10 @@ let searchTimer = null;
 $('q').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(loadList, 250); });
 $('fTrade').addEventListener('change', loadList);
 $('fType').addEventListener('change', loadList);
+$('sortBy').addEventListener('change', () => setSort($('sortBy').value));
+document.querySelectorAll('#tbl th.sortable').forEach((th) => {
+  th.addEventListener('click', () => toggleSort(th.dataset.sort));
+});
 $('photoInput').addEventListener('change', (event) => {
   const files = Array.from(event.target.files || []);
   if (!files.length) return;
